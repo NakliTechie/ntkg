@@ -1,0 +1,9 @@
+/target
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+.DS_Store
+.artifacts/
+tmp/
+/plan
