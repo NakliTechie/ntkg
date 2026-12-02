@@ -51,9 +51,9 @@ Reproduce with `ntkg bench --facts 10000 --queries 200 && ntkg bench --facts 100
 
 ## Query across valid time and transaction time
 
-When HR updates a policy on April 5 retroactive to April 1, insert the replacement with `--effective-from 2026-04-01 --recorded-at 2026-04-05 --conflict-policy auto-supersede`. Pass `--expected-active-id hr-2025` to serialize concurrent writers with `BEGIN IMMEDIATE` and reject stale updates.
+Bi-temporal means every fact and edge records two independent timelines: **valid time** (when a fact was true in the real world) and **transaction time** (when it was written to the database), so you can query both what is true today and what the system believed on any past date.
 
-Query `--as-of 2026-04-15 --known-as-of 2026-04-02` to reconstruct what the store held before April 5, or `--known-as-of 2026-04-06` to read the updated rule. Run `ntkg history --key annual_leave` to inspect the full version chain and `ntkg diff --since 2026-04-01 --until 2026-04-10` to audit changes.
+When HR updates a policy on April 5 retroactive to April 1, insert the replacement with `--effective-from 2026-04-01 --recorded-at 2026-04-05 --conflict-policy auto-supersede`, passing `--expected-active-id hr-2025` to serialize concurrent writers with `BEGIN IMMEDIATE`. Query `--as-of 2026-04-15 --known-as-of 2026-04-02` to reconstruct what the store held before April 5, `--known-as-of 2026-04-06` to read the updated rule, `ntkg history --key annual_leave` for the full chain, and `ntkg diff --since 2026-04-01 --until 2026-04-10` to audit changes.
 
 ## Verify quotes and filter scopes
 
