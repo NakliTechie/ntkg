@@ -1,6 +1,6 @@
 [package]
 name = "stela"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Single-file bi-temporal knowledge graph, ontology, and MCP server over SQLite + FTS5."
@@ -8,12 +8,17 @@ repository = "https://github.com/NakliTechie/stela"
 keywords = ["knowledge-graph", "sqlite", "fts5", "mcp", "bitemporal"]
 categories = ["database", "command-line-utilities"]
 
+[features]
+default = []
+http-adapters = ["dep:ureq"]
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "2", optional = true, default-features = false, features = ["json", "tls"] }
 
 [profile.release]
 lto = true

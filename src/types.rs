@@ -1,0 +1,210 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryItem {
+    pub id: String,
+    /// `"company"`, `"dept:<team>"`, or `"user:<id>"` (lowercased).
+    pub scope: String,
+    pub category: String,
+    pub subject_key: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub source_doc_id: Option<String>,
+    /// Optional verbatim source quote backing this fact (value-level provenance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    /// Optional source location (e.g. `page:4`, `row:12`, `section:3.2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_loc: Option<String>,
+    pub effective_from: String,
+    pub retired_at: Option<String>,
+    pub recorded_at: String,
+    pub retired_recorded_at: Option<String>,
+    pub replaced_by: Option<String>,
+    pub updated_by: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NewMemoryItem {
+    pub id: String,
+    pub scope: String,
+    pub category: String,
+    #[serde(default)]
+    pub subject_key: Option<String>,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub source_doc_id: Option<String>,
+    #[serde(default)]
+    pub source_quote: Option<String>,
+    #[serde(default)]
+    pub source_loc: Option<String>,
+    pub effective_from: String,
+    #[serde(default)]
+    pub recorded_at: Option<String>,
+    pub updated_by: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    Reject,
+    Warn,
+    AutoSupersede,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InsertOutcome {
+    pub item_id: String,
+    pub conflicts: Vec<String>,
+    pub superseded_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryEdge {
+    pub from_id: String,
+    pub rel_type: String,
+    pub to_id: String,
+    pub effective_from: String,
+    #[serde(default)]
+    pub retired_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MemoryAlias {
+    pub alias: String,
+    pub canonical: String,
+    pub scope: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetrievalHit {
+    pub item: MemoryItem,
+    pub bm25: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RelatedHit {
+    pub depth: usize,
+    pub rel_path: String,
+    pub item: MemoryItem,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetrievalResult {
+    pub answerable: bool,
+    pub query_terms: Vec<String>,
+    pub missing_terms: Vec<String>,
+    pub expanded_aliases: Vec<(String, String)>,
+    pub hits: Vec<RetrievalHit>,
+    pub related: Vec<RelatedHit>,
+    pub prompt_context: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AnswerableReport {
+    pub answerable: bool,
+    pub query_terms: Vec<String>,
+    pub missing_terms: Vec<String>,
+    pub expanded_aliases: Vec<(String, String)>,
+    pub hit_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiffReport {
+    pub since: String,
+    pub until: String,
+    pub added: Vec<MemoryItem>,
+    pub retired: Vec<MemoryItem>,
+    pub total_added: usize,
+    pub total_retired: usize,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoreStats {
+    pub total_items: i64,
+    pub active_items: i64,
+    pub retired_items: i64,
+    pub aliases: i64,
+    pub edges: i64,
+    pub open_conflicts: i64,
+    pub scopes: Vec<String>,
+    pub categories: Vec<String>,
+    pub latest_recorded_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ItemDetail {
+    pub item: MemoryItem,
+    pub outgoing_edges: Vec<MemoryEdge>,
+    pub incoming_edges: Vec<MemoryEdge>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConflictGroup {
+    pub scope: String,
+    pub category: String,
+    pub subject_key: String,
+    pub items: Vec<MemoryItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConflictQueueReport {
+    pub total_groups: usize,
+    pub truncated: bool,
+    pub groups: Vec<ConflictGroup>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListResult {
+    pub total: usize,
+    pub truncated: bool,
+    pub items: Vec<MemoryItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryReport {
+    pub query: String,
+    pub total: usize,
+    pub truncated: bool,
+    pub versions: Vec<MemoryItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetireOutcome {
+    pub id: String,
+    pub retired_at: String,
+    pub retired_recorded_at: String,
+}
+
+/// Typed JSONL record for bulk import and export.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JsonlRecord {
+    Item(NewMemoryItem),
+    Alias(MemoryAlias),
+    Edge(MemoryEdge),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportReport {
+    pub items_imported: usize,
+    pub aliases_imported: usize,
+    pub edges_imported: usize,
+    pub conflicts: Vec<String>,
+    pub superseded_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CallerContext<'a> {
+    pub team: Option<&'a str>,
+    pub user: Option<&'a str>,
+}
+
+/// Optional Tier-3 (`max`) semantic fallback/reranker hook.
+/// Implement this trait to plug in a local embedder (e.g. EmbeddingGemma) or remote endpoint
+/// without adding ML dependencies to `stela`'s deterministic core.
+pub trait SemanticReranker {
+    fn rerank(&self, query: &str, candidates: &mut Vec<RetrievalHit>);
+}

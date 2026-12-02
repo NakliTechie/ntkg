@@ -1,15 +1,21 @@
-use std::io::{self, BufRead, Write};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
-use stela::{CallerContext, ConflictPolicy, MemoryEdge, NewMemoryItem, Stela};
+use stela::{classify_error, CallerContext, ConflictPolicy, MemoryEdge, NewMemoryItem, Stela};
 
 #[derive(Parser)]
-#[command(name = "stela", version, about = "Single-file bi-temporal knowledge graph, ontology, and MCP server over SQLite + FTS5.")]
+#[command(
+    name = "stela",
+    version,
+    about = "Single-file bi-temporal knowledge graph, ontology, and MCP server over SQLite + FTS5."
+)]
 struct Cli {
     /// Path to SQLite database file (created if missing).
     #[arg(long, global = true, default_value = "stela.sqlite")]
@@ -38,7 +44,7 @@ impl From<PolicyArg> for ConflictPolicy {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Insert a fact with optional contradiction policy.
+    /// Insert a fact with optional contradiction policy and provenance.
     Insert {
         #[arg(long)] id: String,
         #[arg(long, default_value = "company")] scope: String,
@@ -47,6 +53,8 @@ enum Cmd {
         #[arg(long)] title: String,
         #[arg(long)] body: String,
         #[arg(long)] source_doc_id: Option<String>,
+        #[arg(long)] source_quote: Option<String>,
+        #[arg(long)] source_loc: Option<String>,
         #[arg(long)] effective_from: String,
         #[arg(long)] recorded_at: Option<String>,
         #[arg(long, default_value = "cli")] updated_by: String,
@@ -61,9 +69,41 @@ enum Cmd {
         #[arg(long)] subject_key: Option<String>,
         #[arg(long)] title: String,
         #[arg(long)] body: String,
+        #[arg(long)] source_doc_id: Option<String>,
+        #[arg(long)] source_quote: Option<String>,
+        #[arg(long)] source_loc: Option<String>,
         #[arg(long)] effective_from: String,
         #[arg(long)] recorded_at: Option<String>,
         #[arg(long, default_value = "cli")] updated_by: String,
+    },
+    /// Retire an active fact without replacing it.
+    Retire {
+        #[arg(long)] id: String,
+        #[arg(long)] retired_at: String,
+        #[arg(long)] recorded_at: Option<String>,
+    },
+    /// Fetch a single fact by ID along with its edges.
+    Get {
+        #[arg(long)] id: String,
+    },
+    /// Show bounded bi-temporal version history for a subject_key or item ID.
+    History {
+        #[arg(long)] key: String,
+        #[arg(long)] scope: Option<String>,
+        #[arg(long, default_value_t = 50)] limit: usize,
+    },
+    /// List facts with optional scope/category filters and pagination.
+    List {
+        #[arg(long)] scope: Option<String>,
+        #[arg(long)] category: Option<String>,
+        #[arg(long)] include_retired: bool,
+        #[arg(long, default_value_t = 50)] limit: usize,
+        #[arg(long, default_value_t = 0)] offset: usize,
+    },
+    /// List open contradictions (active facts sharing scope, category, subject_key).
+    Conflicts {
+        #[arg(long)] scope: Option<String>,
+        #[arg(long, default_value_t = 50)] limit: usize,
     },
     /// Register a scoped alias/synonym.
     Alias {
@@ -77,6 +117,7 @@ enum Cmd {
         #[arg(long)] rel_type: String,
         #[arg(long)] to_id: String,
         #[arg(long)] effective_from: String,
+        #[arg(long)] retired_at: Option<String>,
     },
     /// Bi-temporal scoped retrieval.
     Retrieve {
@@ -101,9 +142,19 @@ enum Cmd {
     Diff {
         #[arg(long)] since: String,
         #[arg(long)] until: String,
+        #[arg(long, default_value_t = 200)] limit: usize,
     },
-    /// Show store counts.
+    /// One perception act: store health, counts, open conflicts, scopes, and categories.
     Stats,
+    /// Atomically import JSONL records from a file or stdin (`-`).
+    Import {
+        #[arg(long, default_value = "-")] file: String,
+        #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+    },
+    /// Export all items, aliases, and edges as JSONL to a file or stdout (`-`).
+    Export {
+        #[arg(long, default_value = "-")] file: String,
+    },
     /// Print canonical JSON tool manifest.
     Manifest,
     /// Run a reproducible ingest + query benchmark (deletes temp DB on exit).
@@ -142,8 +193,14 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
             category: categories[i % categories.len()].into(),
             subject_key: None,
             title: format!("Policy {i}: {t_name}"),
-            body: format!("Entry {i} governs {t_body} for region {} quarter {}.", i % 12, (i % 4) + 1),
+            body: format!(
+                "Entry {i} governs {t_body} for region {} quarter {}.",
+                i % 12,
+                (i % 4) + 1
+            ),
             source_doc_id: Some(format!("doc-{}", i / 10)),
+            source_quote: None,
+            source_loc: None,
             effective_from: "2026-01-01".into(),
             recorded_at: Some("2026-01-01".into()),
             updated_by: "bench".into(),
@@ -177,24 +234,41 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
     ];
 
     let mut latencies_ms = Vec::with_capacity(queries);
+    let mut by_q: Vec<Vec<f64>> = vec![Vec::new(); sample_queries.len()];
     for i in 0..queries {
-        let q = sample_queries[i % sample_queries.len()];
+        let qi = i % sample_queries.len();
+        let q = sample_queries[qi];
         let qt0 = Instant::now();
         let _ = store.retrieve_bitemporal(
             q,
-            CallerContext { team: Some("sales"), user: None },
+            CallerContext {
+                team: Some("sales"),
+                user: None,
+            },
             "2026-06-01",
             None,
             2,
             5,
             None,
         )?;
-        latencies_ms.push(qt0.elapsed().as_secs_f64() * 1000.0);
+        let dt = qt0.elapsed().as_secs_f64() * 1000.0;
+        latencies_ms.push(dt);
+        by_q[qi].push(dt);
     }
     latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let p50 = latencies_ms[latencies_ms.len() / 2];
     let p95 = latencies_ms[(latencies_ms.len() * 95) / 100];
     let p99 = latencies_ms[(latencies_ms.len() * 99) / 100];
+    let per_query: serde_json::Map<String, Value> = sample_queries
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            let v = &mut by_q[idx];
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q50 = v[v.len() / 2];
+            ((*q).to_string(), json!((q50 * 100.0).round() / 100.0))
+        })
+        .collect();
 
     let db_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     drop(store);
@@ -213,6 +287,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
             "query_p50_ms": (p50 * 100.0).round() / 100.0,
             "query_p95_ms": (p95 * 100.0).round() / 100.0,
             "query_p99_ms": (p99 * 100.0).round() / 100.0,
+            "per_query_p50_ms": per_query,
         }))?
     );
     Ok(())
@@ -267,14 +342,17 @@ fn run_mcp(mut store: Stela) -> Result<()> {
                             "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val)? }]
                         }
                     }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "isError": true,
-                            "content": [{ "type": "text", "text": e.to_string() }]
-                        }
-                    }),
+                    Err(e) => {
+                        let se = classify_error(&e);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&se.to_json())? }]
+                            }
+                        })
+                    }
                 }
             }
             _ => json!({
@@ -289,8 +367,7 @@ fn run_mcp(mut store: Stela) -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Manifest => {
             println!("{}", serde_json::to_string_pretty(&stela::manifest())?);
@@ -303,43 +380,154 @@ fn main() -> Result<()> {
     let mut store = Stela::open(&cli.db)?;
     match cli.cmd {
         Cmd::Insert {
-            id, scope, category, subject_key, title, body, source_doc_id,
-            effective_from, recorded_at, updated_by, conflict_policy,
+            id,
+            scope,
+            category,
+            subject_key,
+            title,
+            body,
+            source_doc_id,
+            source_quote,
+            source_loc,
+            effective_from,
+            recorded_at,
+            updated_by,
+            conflict_policy,
         } => {
             let out = store.insert_checked(
                 &NewMemoryItem {
-                    id, scope, category, subject_key, title, body, source_doc_id,
-                    effective_from, recorded_at, updated_by,
+                    id,
+                    scope,
+                    category,
+                    subject_key,
+                    title,
+                    body,
+                    source_doc_id,
+                    source_quote,
+                    source_loc,
+                    effective_from,
+                    recorded_at,
+                    updated_by,
                 },
                 conflict_policy.into(),
             )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Supersede {
-            old_id, id, scope, category, subject_key, title, body,
-            effective_from, recorded_at, updated_by,
+            old_id,
+            id,
+            scope,
+            category,
+            subject_key,
+            title,
+            body,
+            source_doc_id,
+            source_quote,
+            source_loc,
+            effective_from,
+            recorded_at,
+            updated_by,
         } => {
             store.supersede(
                 &old_id,
                 &NewMemoryItem {
-                    id: id.clone(), scope, category, subject_key, title, body,
-                    source_doc_id: None, effective_from, recorded_at, updated_by,
+                    id: id.clone(),
+                    scope,
+                    category,
+                    subject_key,
+                    title,
+                    body,
+                    source_doc_id,
+                    source_quote,
+                    source_loc,
+                    effective_from,
+                    recorded_at,
+                    updated_by,
                 },
             )?;
             println!("{}", json!({ "ok": true, "old_id": old_id, "new_id": id }));
         }
-        Cmd::Alias { alias, canonical, scope } => {
+        Cmd::Retire {
+            id,
+            retired_at,
+            recorded_at,
+        } => {
+            let out = store.retire(&id, &retired_at, recorded_at.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::Get { id } => {
+            println!("{}", serde_json::to_string_pretty(&store.get(&id)?)?);
+        }
+        Cmd::History { key, scope, limit } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.history(&key, scope.as_deref(), limit)?)?
+            );
+        }
+        Cmd::List {
+            scope,
+            category,
+            include_retired,
+            limit,
+            offset,
+        } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.list(
+                    scope.as_deref(),
+                    category.as_deref(),
+                    include_retired,
+                    limit,
+                    offset,
+                )?)?
+            );
+        }
+        Cmd::Conflicts { scope, limit } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&store.conflicts(scope.as_deref(), limit)?)?
+            );
+        }
+        Cmd::Alias {
+            alias,
+            canonical,
+            scope,
+        } => {
             store.add_alias(&alias, &canonical, &scope)?;
             println!("{}", json!({ "ok": true }));
         }
-        Cmd::Edge { from_id, rel_type, to_id, effective_from } => {
-            store.add_edge(&MemoryEdge { from_id, rel_type, to_id, effective_from, retired_at: None })?;
+        Cmd::Edge {
+            from_id,
+            rel_type,
+            to_id,
+            effective_from,
+            retired_at,
+        } => {
+            store.add_edge(&MemoryEdge {
+                from_id,
+                rel_type,
+                to_id,
+                effective_from,
+                retired_at,
+            })?;
             println!("{}", json!({ "ok": true }));
         }
-        Cmd::Retrieve { query, team, user, as_of, known_as_of, max_hops, limit, context_only } => {
+        Cmd::Retrieve {
+            query,
+            team,
+            user,
+            as_of,
+            known_as_of,
+            max_hops,
+            limit,
+            context_only,
+        } => {
             let res = store.retrieve_bitemporal(
                 &query,
-                CallerContext { team: team.as_deref(), user: user.as_deref() },
+                CallerContext {
+                    team: team.as_deref(),
+                    user: user.as_deref(),
+                },
                 &as_of,
                 known_as_of.as_deref(),
                 max_hops,
@@ -352,24 +540,108 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
         }
-        Cmd::CheckAnswerable { query, team, user, as_of, known_as_of } => {
+        Cmd::CheckAnswerable {
+            query,
+            team,
+            user,
+            as_of,
+            known_as_of,
+        } => {
             let rep = store.check_answerable(
                 &query,
-                CallerContext { team: team.as_deref(), user: user.as_deref() },
+                CallerContext {
+                    team: team.as_deref(),
+                    user: user.as_deref(),
+                },
                 &as_of,
                 known_as_of.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
-        Cmd::Diff { since, until } => {
-            let rep = store.diff(&since, &until)?;
+        Cmd::Diff {
+            since,
+            until,
+            limit,
+        } => {
+            let rep = store.diff_bounded(&since, &until, limit)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Stats => {
             println!("{}", serde_json::to_string_pretty(&store.stats()?)?);
         }
+        Cmd::Import {
+            file,
+            conflict_policy,
+        } => {
+            let rep = if file == "-" {
+                store.import_jsonl(io::stdin().lock(), conflict_policy.into())?
+            } else {
+                let f = File::open(&file)?;
+                store.import_jsonl(BufReader::new(f), conflict_policy.into())?
+            };
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Cmd::Export { file } => {
+            let count = if file == "-" {
+                store.export_jsonl(io::stdout().lock())?
+            } else {
+                let f = File::create(&file)?;
+                store.export_jsonl(BufWriter::new(f))?
+            };
+            if file != "-" {
+                println!("{}", json!({ "ok": true, "exported": count, "file": file }));
+            }
+        }
         Cmd::Mcp => run_mcp(store)?,
         Cmd::Manifest | Cmd::Bench { .. } => unreachable!(),
     }
     Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            let se = classify_error(&e);
+            eprintln!(
+                "{}",
+                serde_json::to_string_pretty(&se.to_json()).unwrap_or_else(|_| se.to_string())
+            );
+            ExitCode::from(se.code.exit_code() as u8)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::collections::HashSet;
+
+    /// Mechanical manifest parity lint ("two doors, one core"):
+    /// every tool declared in `stela::manifest()` must have a matching CLI subcommand.
+    #[test]
+    fn cli_manifest_parity_lint() {
+        let cmd = Cli::command();
+        let cli_subcommands: HashSet<String> = cmd
+            .get_subcommands()
+            .map(|s| s.get_name().to_string())
+            .collect();
+
+        let manifest = stela::manifest();
+        let tools = manifest["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), stela::TOOL_NAMES.len());
+
+        for tool in tools {
+            let cli_name = tool["cli"]
+                .as_str()
+                .expect("every manifest tool must declare a `cli` subcommand name");
+            assert!(
+                cli_subcommands.contains(cli_name),
+                "manifest tool {} declares cli `{cli_name}`, which is missing from Cli",
+                tool["name"]
+            );
+        }
+    }
 }

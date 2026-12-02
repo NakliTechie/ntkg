@@ -2,20 +2,36 @@
 //!
 //! Zero external servers, zero vector database required, removable AI by default:
 //! - Full bi-temporal history (`effective_from`/`retired_at` valid time + `recorded_at`/`retired_recorded_at` transaction time).
-//! - Deterministic contradiction detection via `(scope, category, subject_key)` (`Reject`, `Warn`, `AutoSupersede`).
+//! - Deterministic contradiction detection via `(scope, category, subject_key)` (`Reject`, `Warn`, `AutoSupersede`) + review queue.
 //! - Multi-tenant scope ACLs (`company`, `dept:<team>`, `user:<id>`) enforced at every recursive hop.
 //! - Cycle-safe 1..=3 hop SQLite `WITH RECURSIVE` graph traversal.
+//! - Value-level provenance (`source_doc_id`, `source_quote`, `source_loc`).
 //! - Alias/synonym grounding + LLM-free `check_answerable` with `missing_terms`.
 //! - Chat-template control-token sanitization on every write.
 //! - Optional pluggable `SemanticReranker` trait for Tier-3 embedding fallback without ML dependencies.
 
+pub mod error;
+pub mod manifest;
+#[cfg(feature = "http-adapters")]
+pub mod rerank;
+pub mod types;
+
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, Write};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection};
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+
+pub use error::{classify_error, ErrorCode, StelaError};
+pub use manifest::{manifest, TOOL_NAMES};
+pub use types::{
+    AnswerableReport, CallerContext, ConflictGroup, ConflictPolicy, ConflictQueueReport,
+    DiffReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, JsonlRecord, ListResult,
+    MemoryAlias, MemoryEdge, MemoryItem, NewMemoryItem, RelatedHit, RetireOutcome, RetrievalHit,
+    RetrievalResult, SemanticReranker, StoreStats,
+};
 
 const CONTROL: &[&str] = &[
     "<|", "|>", "<think>", "</think>", "<start_of_turn>", "<end_of_turn>",
@@ -34,127 +50,11 @@ const STOPWORDS: &[&str] = &[
 ];
 
 const MAX_HOPS_CAP: usize = 3;
+const MAX_BOUNDED_LIMIT: usize = 200;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MemoryItem {
-    pub id: String,
-    /// `"company"`, `"dept:<team>"`, or `"user:<id>"` (lowercased).
-    pub scope: String,
-    pub category: String,
-    pub subject_key: Option<String>,
-    pub title: String,
-    pub body: String,
-    pub source_doc_id: Option<String>,
-    pub effective_from: String,
-    pub retired_at: Option<String>,
-    pub recorded_at: String,
-    pub retired_recorded_at: Option<String>,
-    pub replaced_by: Option<String>,
-    pub updated_by: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NewMemoryItem {
-    pub id: String,
-    pub scope: String,
-    pub category: String,
-    #[serde(default)]
-    pub subject_key: Option<String>,
-    pub title: String,
-    pub body: String,
-    #[serde(default)]
-    pub source_doc_id: Option<String>,
-    pub effective_from: String,
-    #[serde(default)]
-    pub recorded_at: Option<String>,
-    pub updated_by: String,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ConflictPolicy {
-    Reject,
-    Warn,
-    AutoSupersede,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct InsertOutcome {
-    pub item_id: String,
-    pub conflicts: Vec<String>,
-    pub superseded_ids: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MemoryEdge {
-    pub from_id: String,
-    pub rel_type: String,
-    pub to_id: String,
-    pub effective_from: String,
-    #[serde(default)]
-    pub retired_at: Option<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RetrievalHit {
-    pub item: MemoryItem,
-    pub bm25: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RelatedHit {
-    pub depth: usize,
-    pub rel_path: String,
-    pub item: MemoryItem,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RetrievalResult {
-    pub answerable: bool,
-    pub query_terms: Vec<String>,
-    pub missing_terms: Vec<String>,
-    pub expanded_aliases: Vec<(String, String)>,
-    pub hits: Vec<RetrievalHit>,
-    pub related: Vec<RelatedHit>,
-    pub prompt_context: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AnswerableReport {
-    pub answerable: bool,
-    pub query_terms: Vec<String>,
-    pub missing_terms: Vec<String>,
-    pub expanded_aliases: Vec<(String, String)>,
-    pub hit_count: usize,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct DiffReport {
-    pub added: Vec<MemoryItem>,
-    pub retired: Vec<MemoryItem>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StoreStats {
-    pub total_items: i64,
-    pub active_items: i64,
-    pub retired_items: i64,
-    pub aliases: i64,
-    pub edges: i64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CallerContext<'a> {
-    pub team: Option<&'a str>,
-    pub user: Option<&'a str>,
-}
-
-/// Optional Tier-3 (`max`) semantic fallback/reranker hook.
-/// Implement this trait to plug in a local embedder (e.g. EmbeddingGemma) or remote endpoint
-/// without adding ML dependencies to `stela`'s deterministic core.
-pub trait SemanticReranker {
-    fn rerank(&self, query: &str, candidates: &mut Vec<RetrievalHit>);
-}
+const ITEM_COLS: &str = "id, scope, category, subject_key, title, body, source_doc_id, \
+    source_quote, source_loc, effective_from, retired_at, recorded_at, retired_recorded_at, \
+    replaced_by, updated_by";
 
 pub struct Stela {
     conn: Connection,
@@ -163,12 +63,67 @@ pub struct Stela {
 fn sanitize(text: &str, field: &str) -> Result<String> {
     let t = text.trim();
     if t.is_empty() {
-        bail!("{field} cannot be empty");
+        return Err(StelaError::new(
+            ErrorCode::ValidationError,
+            format!("{field} cannot be empty"),
+            format!("Provide a non-empty value for `{field}`."),
+        )
+        .into());
     }
     if let Some(tok) = CONTROL.iter().find(|c| t.contains(*c)) {
-        bail!("{field} cannot contain chat-template control token \"{tok}\"");
+        return Err(StelaError::new(
+            ErrorCode::ControlTokenRejected,
+            format!("{field} cannot contain chat-template control token \"{tok}\""),
+            format!("Strip control tokens like \"{tok}\" from `{field}` before writing."),
+        )
+        .into());
     }
     Ok(t.to_string())
+}
+
+fn sanitize_opt(text: &Option<String>, field: &str) -> Result<Option<String>> {
+    match text {
+        None => Ok(None),
+        Some(v) => {
+            let t = v.trim();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if let Some(tok) = CONTROL.iter().find(|c| t.contains(*c)) {
+                return Err(StelaError::new(
+                    ErrorCode::ControlTokenRejected,
+                    format!("{field} cannot contain chat-template control token \"{tok}\""),
+                    format!("Strip control tokens like \"{tok}\" from `{field}` before writing."),
+                )
+                .into());
+            }
+            Ok(Some(t.to_string()))
+        }
+    }
+}
+
+pub fn validate_date(date: &str, field: &str) -> Result<String> {
+    let d = date.trim();
+    let bytes = d.as_bytes();
+    let valid_shape = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit());
+    if valid_shape {
+        let month: u32 = d[5..7].parse().unwrap_or(0);
+        let day: u32 = d[8..10].parse().unwrap_or(0);
+        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            return Ok(d.to_string());
+        }
+    }
+    Err(StelaError::new(
+        ErrorCode::InvalidDate,
+        format!("{field} must be YYYY-MM-DD, got \"{date}\""),
+        format!("Pass `{field}` as an ISO date like `2026-04-01`."),
+    )
+    .into())
 }
 
 pub fn normalize_scope(scope: &str) -> Result<String> {
@@ -184,13 +139,24 @@ pub fn normalize_scope(scope: &str) -> Result<String> {
             }
         }
     }
-    bail!("scope must be \"company\", \"dept:<team>\", or \"user:<id>\", got \"{scope}\"");
+    Err(StelaError::new(
+        ErrorCode::InvalidScope,
+        format!("scope must be \"company\", \"dept:<team>\", or \"user:<id>\", got \"{scope}\""),
+        "Use `company`, `dept:<team>`, or `user:<id>` for `scope`.",
+    )
+    .into())
 }
 
 fn normalize_opt_key(key: &Option<String>) -> Result<Option<String>> {
     match key {
         None => Ok(None),
-        Some(k) => Ok(Some(sanitize(k, "subject_key")?.to_lowercase())),
+        Some(k) => {
+            if k.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(sanitize(k, "subject_key")?.to_lowercase()))
+            }
+        }
     }
 }
 
@@ -210,130 +176,64 @@ fn tokenize(text: &str) -> Vec<String> {
     out
 }
 
-/// Canonical tool manifest shared by the CLI and stdio MCP server ("two doors, one core").
-pub fn manifest() -> Value {
-    json!({
-        "name": "stela",
-        "version": env!("CARGO_PKG_VERSION"),
-        "tools": [
-            {
-                "name": "stela_insert",
-                "description": "Insert a fact into the bi-temporal SQLite knowledge graph with optional contradiction policy (reject, warn, auto_supersede).",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["id", "scope", "category", "title", "body", "effective_from", "updated_by"],
-                    "properties": {
-                        "id": { "type": "string" },
-                        "scope": { "type": "string", "description": "company | dept:<team> | user:<id>" },
-                        "category": { "type": "string" },
-                        "subject_key": { "type": "string" },
-                        "title": { "type": "string" },
-                        "body": { "type": "string" },
-                        "source_doc_id": { "type": "string" },
-                        "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
-                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
-                        "updated_by": { "type": "string" },
-                        "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] }
-                    }
-                }
-            },
-            {
-                "name": "stela_supersede",
-                "description": "Atomically retire an existing fact and insert its replacement, preserving full bi-temporal history.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["old_id", "item"],
-                    "properties": {
-                        "old_id": { "type": "string" },
-                        "item": { "type": "object" }
-                    }
-                }
-            },
-            {
-                "name": "stela_alias",
-                "description": "Register a scoped synonym/alias (e.g. pto -> annual leave) for deterministic query expansion.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["alias", "canonical", "scope"],
-                    "properties": {
-                        "alias": { "type": "string" },
-                        "canonical": { "type": "string" },
-                        "scope": { "type": "string" }
-                    }
-                }
-            },
-            {
-                "name": "stela_edge",
-                "description": "Add a typed directed edge between two facts for cycle-safe multi-hop traversal.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["from_id", "rel_type", "to_id", "effective_from"],
-                    "properties": {
-                        "from_id": { "type": "string" },
-                        "rel_type": { "type": "string" },
-                        "to_id": { "type": "string" },
-                        "effective_from": { "type": "string" },
-                        "retired_at": { "type": "string" }
-                    }
-                }
-            },
-            {
-                "name": "stela_retrieve",
-                "description": "Bi-temporal scoped retrieval with alias expansion, BM25 ranking, multi-hop edge walk, and LLM-free answerability check.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["query", "as_of"],
-                    "properties": {
-                        "query": { "type": "string" },
-                        "team": { "type": "string" },
-                        "user": { "type": "string" },
-                        "as_of": { "type": "string", "description": "Valid time YYYY-MM-DD" },
-                        "known_as_of": { "type": "string", "description": "Transaction time YYYY-MM-DD" },
-                        "max_hops": { "type": "integer", "minimum": 0, "maximum": 3 },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-                    }
-                }
-            },
-            {
-                "name": "stela_check_answerable",
-                "description": "LLM-free answerability check returning missing terms and hit count for a scoped query.",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["query", "as_of"],
-                    "properties": {
-                        "query": { "type": "string" },
-                        "team": { "type": "string" },
-                        "user": { "type": "string" },
-                        "as_of": { "type": "string" },
-                        "known_as_of": { "type": "string" }
-                    }
-                }
-            },
-            {
-                "name": "stela_diff",
-                "description": "List facts recorded or retired between two transaction-time dates (inclusive).",
-                "inputSchema": {
-                    "type": "object",
-                    "required": ["since", "until"],
-                    "properties": {
-                        "since": { "type": "string" },
-                        "until": { "type": "string" }
-                    }
-                }
-            },
-            {
-                "name": "stela_stats",
-                "description": "Return counts of active/retired facts, aliases, and edges in the SQLite file.",
-                "inputSchema": { "type": "object", "properties": {} }
-            }
-        ]
+struct CleanItem {
+    id: String,
+    scope: String,
+    category: String,
+    subject_key: Option<String>,
+    title: String,
+    body: String,
+    source_doc_id: Option<String>,
+    source_quote: Option<String>,
+    source_loc: Option<String>,
+    effective_from: String,
+    recorded_at: String,
+    updated_by: String,
+}
+
+fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
+    let id = sanitize(&item.id, "id")?;
+    let scope = normalize_scope(&item.scope)?;
+    let category = sanitize(&item.category, "category")?.to_lowercase();
+    let subject_key = normalize_opt_key(&item.subject_key)?;
+    let title = sanitize(&item.title, "title")?;
+    let body = sanitize(&item.body, "body")?;
+    let source_doc_id = sanitize_opt(&item.source_doc_id, "source_doc_id")?;
+    let source_quote = sanitize_opt(&item.source_quote, "source_quote")?;
+    let source_loc = sanitize_opt(&item.source_loc, "source_loc")?;
+    let effective_from = validate_date(&item.effective_from, "effective_from")?;
+    let recorded_at = match item.recorded_at.as_deref() {
+        Some(r) => validate_date(r, "recorded_at")?,
+        None => effective_from.clone(),
+    };
+    let updated_by = sanitize(&item.updated_by, "updated_by")?;
+    Ok(CleanItem {
+        id,
+        scope,
+        category,
+        subject_key,
+        title,
+        body,
+        source_doc_id,
+        source_quote,
+        source_loc,
+        effective_from,
+        recorded_at,
+        updated_by,
     })
 }
 
 impl Stela {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA wal_autocheckpoint = 1000;
+             PRAGMA cache_size = -64000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 268435456;",
+        )?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -341,6 +241,10 @@ impl Stela {
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "PRAGMA cache_size = -32000;
+             PRAGMA temp_store = MEMORY;",
+        )?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -358,6 +262,8 @@ impl Stela {
                 title TEXT NOT NULL,
                 body TEXT NOT NULL,
                 source_doc_id TEXT,
+                source_quote TEXT,
+                source_loc TEXT,
                 effective_from TEXT NOT NULL,
                 retired_at TEXT,
                 recorded_at TEXT NOT NULL,
@@ -370,6 +276,11 @@ impl Stela {
             CREATE INDEX IF NOT EXISTS idx_memory_subject_key
                 ON memory_items(scope, category, subject_key)
                 WHERE subject_key IS NOT NULL AND retired_at IS NULL;
+            CREATE INDEX IF NOT EXISTS idx_memory_recorded_at
+                ON memory_items(recorded_at);
+            CREATE INDEX IF NOT EXISTS idx_memory_retired_recorded_at
+                ON memory_items(retired_recorded_at)
+                WHERE retired_recorded_at IS NOT NULL;
 
             CREATE TABLE IF NOT EXISTS memory_aliases (
                 alias_lower TEXT NOT NULL,
@@ -386,17 +297,63 @@ impl Stela {
                 effective_from TEXT NOT NULL,
                 retired_at TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_edges_from ON memory_edges(from_id);
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-                item_id UNINDEXED,
-                title,
-                body,
-                category,
-                tokenize = 'porter unicode61'
-            );
+            CREATE INDEX IF NOT EXISTS idx_edges_from_dates
+                ON memory_edges(from_id, effective_from, retired_at);
+            CREATE INDEX IF NOT EXISTS idx_edges_to ON memory_edges(to_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
+                ON memory_edges(from_id, rel_type, to_id, effective_from);
             ",
         )?;
+
+        // Additive migration for v0.1.0 databases lacking source_quote / source_loc.
+        let mut cols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(memory_items)")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                cols.insert(row?);
+            }
+        }
+        if !cols.contains("source_quote") {
+            self.conn
+                .execute("ALTER TABLE memory_items ADD COLUMN source_quote TEXT", [])?;
+        }
+        if !cols.contains("source_loc") {
+            self.conn
+                .execute("ALTER TABLE memory_items ADD COLUMN source_loc TEXT", [])?;
+        }
+
+        // External-content FTS5 keyed by memory_items.rowid (no duplicate text, fast integer rowid join).
+        // If an older v0.1.0 standalone memory_fts table exists, migrate it cleanly.
+        let existing_fts_sql: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let needs_rebuild = match existing_fts_sql {
+            None => true,
+            Some(ref sql) => !sql.contains("content='memory_items'"),
+        };
+        if needs_rebuild {
+            self.conn.execute_batch(
+                "
+                DROP TABLE IF EXISTS memory_fts;
+                CREATE VIRTUAL TABLE memory_fts USING fts5(
+                    title,
+                    body,
+                    category,
+                    content='memory_items',
+                    content_rowid='rowid',
+                    tokenize = 'porter unicode61'
+                );
+                INSERT INTO memory_fts(memory_fts, rank) VALUES('rank', 'bm25(4.0, 1.0, 2.0)');
+                INSERT INTO memory_fts(memory_fts) VALUES('rebuild');
+                ",
+            )?;
+        }
+
         Ok(())
     }
 
@@ -412,41 +369,41 @@ impl Stela {
     }
 
     pub fn add_edge(&self, edge: &MemoryEdge) -> Result<()> {
+        let from_id = sanitize(&edge.from_id, "from_id")?;
+        let to_id = sanitize(&edge.to_id, "to_id")?;
         let rel = sanitize(&edge.rel_type, "rel_type")?;
+        let effective_from = validate_date(&edge.effective_from, "effective_from")?;
+        let retired_at = match edge.retired_at.as_deref() {
+            Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
+            _ => None,
+        };
         self.conn.execute(
             "INSERT INTO memory_edges (from_id, rel_type, to_id, effective_from, retired_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![edge.from_id, rel, edge.to_id, edge.effective_from, edge.retired_at],
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(from_id, rel_type, to_id, effective_from)
+             DO UPDATE SET retired_at = excluded.retired_at",
+            params![from_id, rel, to_id, effective_from, retired_at],
         )?;
         Ok(())
     }
 
     pub fn insert(&self, item: &NewMemoryItem) -> Result<()> {
-        let sc = normalize_scope(&item.scope)?;
-        let cat = sanitize(&item.category, "category")?.to_lowercase();
-        let subj = normalize_opt_key(&item.subject_key)?;
-        let title = sanitize(&item.title, "title")?;
-        let body = sanitize(&item.body, "body")?;
-        let updated_by = sanitize(&item.updated_by, "updated_by")?;
-        let recorded_at = item
-            .recorded_at
-            .as_deref()
-            .unwrap_or(&item.effective_from)
-            .to_string();
-
+        let c = clean_new_item(item)?;
         self.conn.execute(
             "INSERT INTO memory_items
-                (id, scope, category, subject_key, title, body, source_doc_id,
+                (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
                  effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
             params![
-                item.id, sc, cat, subj, title, body, item.source_doc_id,
-                item.effective_from, recorded_at, updated_by
+                c.id, c.scope, c.category, c.subject_key, c.title, c.body,
+                c.source_doc_id, c.source_quote, c.source_loc,
+                c.effective_from, c.recorded_at, c.updated_by
             ],
         )?;
+        let rowid = self.conn.last_insert_rowid();
         self.conn.execute(
-            "INSERT INTO memory_fts (item_id, title, body, category) VALUES (?1, ?2, ?3, ?4)",
-            params![item.id, title, body, cat],
+            "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, c.title, c.body, c.category],
         )?;
         Ok(())
     }
@@ -457,30 +414,22 @@ impl Stela {
         {
             let mut istmt = tx.prepare(
                 "INSERT INTO memory_items
-                    (id, scope, category, subject_key, title, body, source_doc_id,
+                    (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
                      effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
             )?;
             let mut fstmt = tx.prepare(
-                "INSERT INTO memory_fts (item_id, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
             )?;
             for item in items {
-                let sc = normalize_scope(&item.scope)?;
-                let cat = sanitize(&item.category, "category")?.to_lowercase();
-                let subj = normalize_opt_key(&item.subject_key)?;
-                let title = sanitize(&item.title, "title")?;
-                let body = sanitize(&item.body, "body")?;
-                let updated_by = sanitize(&item.updated_by, "updated_by")?;
-                let recorded_at = item
-                    .recorded_at
-                    .as_deref()
-                    .unwrap_or(&item.effective_from)
-                    .to_string();
+                let c = clean_new_item(item)?;
                 istmt.execute(params![
-                    item.id, sc, cat, subj, title, body, item.source_doc_id,
-                    item.effective_from, recorded_at, updated_by
+                    c.id, c.scope, c.category, c.subject_key, c.title, c.body,
+                    c.source_doc_id, c.source_quote, c.source_loc,
+                    c.effective_from, c.recorded_at, c.updated_by
                 ])?;
-                fstmt.execute(params![item.id, title, body, cat])?;
+                let rowid = tx.last_insert_rowid();
+                fstmt.execute(params![rowid, c.title, c.body, c.category])?;
             }
         }
         tx.commit()?;
@@ -492,167 +441,612 @@ impl Stela {
         item: &NewMemoryItem,
         policy: ConflictPolicy,
     ) -> Result<InsertOutcome> {
-        let sc = normalize_scope(&item.scope)?;
-        let cat = sanitize(&item.category, "category")?.to_lowercase();
-        let subj = normalize_opt_key(&item.subject_key)?;
-        let title = sanitize(&item.title, "title")?;
-        let body = sanitize(&item.body, "body")?;
-        let updated_by = sanitize(&item.updated_by, "updated_by")?;
-        let recorded_at = item
-            .recorded_at
-            .as_deref()
-            .unwrap_or(&item.effective_from)
-            .to_string();
-
+        let c = clean_new_item(item)?;
         let tx = self.conn.transaction()?;
-        let mut active_conflicts = Vec::new();
-        if let Some(ref key) = subj {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM memory_items
-                  WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
-                    AND retired_at IS NULL AND id != ?4
-                  ORDER BY effective_from, id",
-            )?;
-            for row in stmt.query_map(params![sc, cat, key, item.id], |r| r.get::<_, String>(0))? {
-                active_conflicts.push(row?);
-            }
-        }
-
-        let mut superseded_ids = Vec::new();
-        if !active_conflicts.is_empty() {
-            match policy {
-                ConflictPolicy::Reject => {
-                    bail!(
-                        "contradiction on ({sc}, {cat}, {}): active item(s) [{}] already exist",
-                        subj.as_deref().unwrap_or(""),
-                        active_conflicts.join(", ")
-                    );
-                }
-                ConflictPolicy::Warn => {}
-                ConflictPolicy::AutoSupersede => {
-                    for old_id in &active_conflicts {
-                        tx.execute(
-                            "UPDATE memory_items
-                                SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3
-                              WHERE id = ?4 AND retired_at IS NULL",
-                            params![item.effective_from, recorded_at, item.id, old_id],
-                        )?;
-                        superseded_ids.push(old_id.clone());
-                    }
-                }
-            }
-        }
-
-        tx.execute(
-            "INSERT INTO memory_items
-                (id, scope, category, subject_key, title, body, source_doc_id,
-                 effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10)",
-            params![
-                item.id, sc, cat, subj, title, body, item.source_doc_id,
-                item.effective_from, recorded_at, updated_by
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO memory_fts (item_id, title, body, category) VALUES (?1, ?2, ?3, ?4)",
-            params![item.id, title, body, cat],
-        )?;
+        let outcome = insert_checked_tx(&tx, &c, policy)?;
         tx.commit()?;
-
-        let conflicts = if policy == ConflictPolicy::Warn {
-            active_conflicts
-        } else {
-            Vec::new()
-        };
-        Ok(InsertOutcome {
-            item_id: item.id.clone(),
-            conflicts,
-            superseded_ids,
-        })
+        Ok(outcome)
     }
 
     pub fn supersede(&mut self, old_id: &str, replacement: &NewMemoryItem) -> Result<()> {
+        let old_id = sanitize(old_id, "old_id")?;
+        let c = clean_new_item(replacement)?;
         let tx = self.conn.transaction()?;
-        let sc = normalize_scope(&replacement.scope)?;
-        let cat = sanitize(&replacement.category, "category")?.to_lowercase();
-        let subj = normalize_opt_key(&replacement.subject_key)?;
-        let title = sanitize(&replacement.title, "title")?;
-        let body = sanitize(&replacement.body, "body")?;
-        let updated_by = sanitize(&replacement.updated_by, "updated_by")?;
-        let recorded_at = replacement
-            .recorded_at
-            .as_deref()
-            .unwrap_or(&replacement.effective_from)
-            .to_string();
 
         let changed = tx.execute(
             "UPDATE memory_items
                 SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3
               WHERE id = ?4 AND retired_at IS NULL",
-            params![replacement.effective_from, recorded_at, replacement.id, old_id],
+            params![c.effective_from, c.recorded_at, c.id, old_id],
         )?;
         if changed == 0 {
-            bail!("cannot supersede \"{old_id}\": not found or already retired");
+            let exists: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT retired_at FROM memory_items WHERE id = ?1",
+                    params![old_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            return match exists {
+                None => Err(StelaError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot supersede \"{old_id}\": item not found"),
+                    format!("Run `stela get --id {old_id}` or `stela list` to inspect valid IDs."),
+                )
+                .into()),
+                Some(_) => Err(StelaError::new(
+                    ErrorCode::AlreadyRetired,
+                    format!("cannot supersede \"{old_id}\": item is already retired"),
+                    format!("Run `stela history --key {old_id}` to find the active replacement ID."),
+                )
+                .into()),
+            };
         }
         tx.execute(
             "INSERT INTO memory_items
-                (id, scope, category, subject_key, title, body, source_doc_id,
+                (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
                  effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, NULL, NULL, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
             params![
-                replacement.id, sc, cat, subj, title, body, replacement.source_doc_id,
-                replacement.effective_from, recorded_at, updated_by
+                c.id, c.scope, c.category, c.subject_key, c.title, c.body,
+                c.source_doc_id, c.source_quote, c.source_loc,
+                c.effective_from, c.recorded_at, c.updated_by
             ],
         )?;
+        let rowid = tx.last_insert_rowid();
         tx.execute(
-            "INSERT INTO memory_fts (item_id, title, body, category) VALUES (?1, ?2, ?3, ?4)",
-            params![replacement.id, title, body, cat],
+            "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, c.title, c.body, c.category],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn diff(&self, since: &str, until: &str) -> Result<DiffReport> {
-        let mut added = Vec::new();
-        let mut stmt = self.conn.prepare(
-            "SELECT id, scope, category, subject_key, title, body, source_doc_id,
-                    effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by
-               FROM memory_items
-              WHERE recorded_at >= ?1 AND recorded_at <= ?2
-              ORDER BY recorded_at, id",
+    /// Retire an active fact without inserting a replacement.
+    pub fn retire(
+        &mut self,
+        id: &str,
+        retired_at: &str,
+        recorded_at: Option<&str>,
+    ) -> Result<RetireOutcome> {
+        let id = sanitize(id, "id")?;
+        let retired_at = validate_date(retired_at, "retired_at")?;
+        let retired_recorded_at = match recorded_at {
+            Some(r) => validate_date(r, "recorded_at")?,
+            None => retired_at.clone(),
+        };
+
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE memory_items
+                SET retired_at = ?1, retired_recorded_at = ?2
+              WHERE id = ?3 AND retired_at IS NULL",
+            params![retired_at, retired_recorded_at, id],
         )?;
-        for row in stmt.query_map(params![since, until], row_to_item)? {
+        if changed == 0 {
+            let exists: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT retired_at FROM memory_items WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            return match exists {
+                None => Err(StelaError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot retire \"{id}\": item not found"),
+                    "Run `stela list` to inspect existing item IDs.",
+                )
+                .into()),
+                Some(_) => Err(StelaError::new(
+                    ErrorCode::AlreadyRetired,
+                    format!("cannot retire \"{id}\": item is already retired"),
+                    format!("Run `stela get --id {id}` to inspect its retirement dates."),
+                )
+                .into()),
+            };
+        }
+        tx.commit()?;
+        Ok(RetireOutcome {
+            id,
+            retired_at,
+            retired_recorded_at,
+        })
+    }
+
+    /// Fetch a single fact by ID along with its outgoing and incoming edges.
+    pub fn get(&self, id: &str) -> Result<ItemDetail> {
+        let id = sanitize(id, "id")?;
+        let sql = format!("SELECT {ITEM_COLS} FROM memory_items WHERE id = ?1");
+        let item = self
+            .conn
+            .query_row(&sql, params![id], row_to_item)
+            .optional()?
+            .ok_or_else(|| {
+                StelaError::new(
+                    ErrorCode::NotFound,
+                    format!("item \"{id}\" not found"),
+                    "Run `stela list` or `stela retrieve` to locate existing items.",
+                )
+            })?;
+
+        let mut outgoing_edges = Vec::new();
+        let mut ostmt = self.conn.prepare(
+            "SELECT from_id, rel_type, to_id, effective_from, retired_at
+               FROM memory_edges WHERE from_id = ?1 ORDER BY effective_from, rel_type, to_id",
+        )?;
+        for row in ostmt.query_map(params![id], row_to_edge)? {
+            outgoing_edges.push(row?);
+        }
+
+        let mut incoming_edges = Vec::new();
+        let mut istmt = self.conn.prepare(
+            "SELECT from_id, rel_type, to_id, effective_from, retired_at
+               FROM memory_edges WHERE to_id = ?1 ORDER BY effective_from, rel_type, from_id",
+        )?;
+        for row in istmt.query_map(params![id], row_to_edge)? {
+            incoming_edges.push(row?);
+        }
+
+        Ok(ItemDetail {
+            item,
+            outgoing_edges,
+            incoming_edges,
+        })
+    }
+
+    /// Return bounded bi-temporal version history for a `subject_key` or item `id`.
+    pub fn history(
+        &self,
+        key: &str,
+        scope: Option<&str>,
+        limit: usize,
+    ) -> Result<HistoryReport> {
+        let key_clean = sanitize(key, "key")?;
+        let scope_norm = match scope {
+            Some(s) => Some(normalize_scope(s)?),
+            None => None,
+        };
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
+
+        // If `key` matches an item id with a subject_key, expand to that subject_key's lineage.
+        let mut target_subject: Option<(String, String, String)> = None;
+        if let Some((sc, cat, Some(sk))) = self
+            .conn
+            .query_row(
+                "SELECT scope, category, subject_key FROM memory_items WHERE id = ?1",
+                params![key_clean],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            target_subject = Some((sc, cat, sk));
+        }
+
+        let mut versions = Vec::new();
+        let total: usize;
+        if let Some((sc, cat, sk)) = target_subject {
+            let cnt: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM memory_items WHERE scope = ?1 AND category = ?2 AND subject_key = ?3",
+                params![sc, cat, sk],
+                |r| r.get(0),
+            )?;
+            total = cnt as usize;
+            let sql = format!(
+                "SELECT {ITEM_COLS} FROM memory_items
+                  WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
+                  ORDER BY effective_from ASC, recorded_at ASC, id ASC
+                  LIMIT ?4"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            for row in stmt.query_map(params![sc, cat, sk, cap as i64], row_to_item)? {
+                versions.push(row?);
+            }
+        } else {
+            let key_lower = key_clean.to_lowercase();
+            let cnt: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM memory_items
+                  WHERE (subject_key = ?1 OR id = ?2 OR replaced_by = ?2)
+                    AND (?3 IS NULL OR scope = ?3)",
+                params![key_lower, key_clean, scope_norm],
+                |r| r.get(0),
+            )?;
+            total = cnt as usize;
+            let sql = format!(
+                "SELECT {ITEM_COLS} FROM memory_items
+                  WHERE (subject_key = ?1 OR id = ?2 OR replaced_by = ?2)
+                    AND (?3 IS NULL OR scope = ?3)
+                  ORDER BY effective_from ASC, recorded_at ASC, id ASC
+                  LIMIT ?4"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            for row in stmt.query_map(
+                params![key_lower, key_clean, scope_norm, cap as i64],
+                row_to_item,
+            )? {
+                versions.push(row?);
+            }
+        }
+
+        Ok(HistoryReport {
+            query: key_clean,
+            total,
+            truncated: total > versions.len(),
+            versions,
+        })
+    }
+
+    /// Bounded listing of facts with optional scope and category filters.
+    pub fn list(
+        &self,
+        scope: Option<&str>,
+        category: Option<&str>,
+        include_retired: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<ListResult> {
+        let scope_norm = match scope {
+            Some(s) => Some(normalize_scope(s)?),
+            None => None,
+        };
+        let cat_norm = match category {
+            Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
+            None => None,
+        };
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
+        let inc = if include_retired { 1i64 } else { 0i64 };
+
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items
+              WHERE (?1 IS NULL OR scope = ?1)
+                AND (?2 IS NULL OR category = ?2)
+                AND (?3 = 1 OR retired_at IS NULL)",
+            params![scope_norm, cat_norm, inc],
+            |r| r.get(0),
+        )?;
+
+        let sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items
+              WHERE (?1 IS NULL OR scope = ?1)
+                AND (?2 IS NULL OR category = ?2)
+                AND (?3 = 1 OR retired_at IS NULL)
+              ORDER BY recorded_at DESC, id ASC
+              LIMIT ?4 OFFSET ?5"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(
+            params![scope_norm, cat_norm, inc, cap as i64, offset as i64],
+            row_to_item,
+        )? {
+            items.push(row?);
+        }
+
+        Ok(ListResult {
+            total: total as usize,
+            truncated: (offset + items.len()) < (total as usize),
+            items,
+        })
+    }
+
+    /// Contradiction review queue: active facts sharing `(scope, category, subject_key)`.
+    pub fn conflicts(&self, scope: Option<&str>, limit: usize) -> Result<ConflictQueueReport> {
+        let scope_norm = match scope {
+            Some(s) => Some(normalize_scope(s)?),
+            None => None,
+        };
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
+
+        let total_groups: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT scope, category, subject_key
+                  FROM memory_items
+                 WHERE subject_key IS NOT NULL AND retired_at IS NULL
+                   AND (?1 IS NULL OR scope = ?1)
+                 GROUP BY scope, category, subject_key
+                HAVING COUNT(*) > 1
+            )",
+            params![scope_norm],
+            |r| r.get(0),
+        )?;
+
+        let mut gstmt = self.conn.prepare(
+            "SELECT scope, category, subject_key
+               FROM memory_items
+              WHERE subject_key IS NOT NULL AND retired_at IS NULL
+                AND (?1 IS NULL OR scope = ?1)
+              GROUP BY scope, category, subject_key
+             HAVING COUNT(*) > 1
+              ORDER BY scope, category, subject_key
+              LIMIT ?2",
+        )?;
+        let mut keys = Vec::new();
+        for row in gstmt.query_map(params![scope_norm, cap as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })? {
+            keys.push(row?);
+        }
+
+        let item_sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items
+              WHERE scope = ?1 AND category = ?2 AND subject_key = ?3 AND retired_at IS NULL
+              ORDER BY effective_from ASC, recorded_at ASC, id ASC"
+        );
+        let mut istmt = self.conn.prepare(&item_sql)?;
+        let mut groups = Vec::with_capacity(keys.len());
+        for (sc, cat, sk) in keys {
+            let mut items = Vec::new();
+            for row in istmt.query_map(params![sc, cat, sk], row_to_item)? {
+                items.push(row?);
+            }
+            groups.push(ConflictGroup {
+                scope: sc,
+                category: cat,
+                subject_key: sk,
+                items,
+            });
+        }
+
+        Ok(ConflictQueueReport {
+            total_groups: total_groups as usize,
+            truncated: (total_groups as usize) > groups.len(),
+            groups,
+        })
+    }
+
+    pub fn diff(&self, since: &str, until: &str) -> Result<DiffReport> {
+        self.diff_bounded(since, until, MAX_BOUNDED_LIMIT)
+    }
+
+    pub fn diff_bounded(&self, since: &str, until: &str, limit: usize) -> Result<DiffReport> {
+        let since = validate_date(since, "since")?;
+        let until = validate_date(until, "until")?;
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
+
+        let total_added: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE recorded_at >= ?1 AND recorded_at <= ?2",
+            params![since, until],
+            |r| r.get(0),
+        )?;
+        let total_retired: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items
+              WHERE retired_recorded_at IS NOT NULL
+                AND retired_recorded_at >= ?1 AND retired_recorded_at <= ?2",
+            params![since, until],
+            |r| r.get(0),
+        )?;
+
+        let added_sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items
+              WHERE recorded_at >= ?1 AND recorded_at <= ?2
+              ORDER BY recorded_at, id
+              LIMIT ?3"
+        );
+        let mut added = Vec::new();
+        let mut stmt = self.conn.prepare(&added_sql)?;
+        for row in stmt.query_map(params![since, until, cap as i64], row_to_item)? {
             added.push(row?);
         }
 
-        let mut retired = Vec::new();
-        let mut stmt2 = self.conn.prepare(
-            "SELECT id, scope, category, subject_key, title, body, source_doc_id,
-                    effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by
-               FROM memory_items
+        let retired_sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items
               WHERE retired_recorded_at IS NOT NULL
                 AND retired_recorded_at >= ?1 AND retired_recorded_at <= ?2
-              ORDER BY retired_recorded_at, id",
-        )?;
-        for row in stmt2.query_map(params![since, until], row_to_item)? {
+              ORDER BY retired_recorded_at, id
+              LIMIT ?3"
+        );
+        let mut retired = Vec::new();
+        let mut stmt2 = self.conn.prepare(&retired_sql)?;
+        for row in stmt2.query_map(params![since, until, cap as i64], row_to_item)? {
             retired.push(row?);
         }
 
-        Ok(DiffReport { added, retired })
+        let truncated = (total_added as usize) > added.len()
+            || (total_retired as usize) > retired.len();
+
+        Ok(DiffReport {
+            since,
+            until,
+            added,
+            retired,
+            total_added: total_added as usize,
+            total_retired: total_retired as usize,
+            truncated,
+        })
     }
 
+    /// One perception act (DRIVER.md): full store health in a single bounded read.
     pub fn stats(&self) -> Result<StoreStats> {
-        let total_items: i64 = self.conn.query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))?;
-        let active_items: i64 = self.conn.query_row("SELECT COUNT(*) FROM memory_items WHERE retired_at IS NULL", [], |r| r.get(0))?;
-        let aliases: i64 = self.conn.query_row("SELECT COUNT(*) FROM memory_aliases", [], |r| r.get(0))?;
-        let edges: i64 = self.conn.query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0))?;
+        let total_items: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))?;
+        let active_items: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE retired_at IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let aliases: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_aliases", [], |r| r.get(0))?;
+        let edges: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0))?;
+        let open_conflicts: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM (
+                SELECT 1 FROM memory_items
+                 WHERE subject_key IS NOT NULL AND retired_at IS NULL
+                 GROUP BY scope, category, subject_key
+                HAVING COUNT(*) > 1
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        let latest_recorded_at: Option<String> = self
+            .conn
+            .query_row("SELECT MAX(recorded_at) FROM memory_items", [], |r| r.get(0))?;
+
+        let mut scopes = Vec::new();
+        let mut sstmt = self
+            .conn
+            .prepare("SELECT DISTINCT scope FROM memory_items ORDER BY scope LIMIT 50")?;
+        for row in sstmt.query_map([], |r| r.get::<_, String>(0))? {
+            scopes.push(row?);
+        }
+
+        let mut categories = Vec::new();
+        let mut cstmt = self
+            .conn
+            .prepare("SELECT DISTINCT category FROM memory_items ORDER BY category LIMIT 50")?;
+        for row in cstmt.query_map([], |r| r.get::<_, String>(0))? {
+            categories.push(row?);
+        }
+
         Ok(StoreStats {
             total_items,
             active_items,
             retired_items: total_items - active_items,
             aliases,
             edges,
+            open_conflicts,
+            scopes,
+            categories,
+            latest_recorded_at,
         })
+    }
+
+    /// Atomically import JSONL records (`item`, `alias`, `edge`) inside a single transaction.
+    pub fn import_jsonl<R: BufRead>(
+        &mut self,
+        reader: R,
+        policy: ConflictPolicy,
+    ) -> Result<ImportReport> {
+        let tx = self.conn.transaction()?;
+        let mut report = ImportReport {
+            items_imported: 0,
+            aliases_imported: 0,
+            edges_imported: 0,
+            conflicts: Vec::new(),
+            superseded_ids: Vec::new(),
+        };
+
+        for (idx, line) in reader.lines().enumerate() {
+            let line = line?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let rec: JsonlRecord = serde_json::from_str(trimmed).map_err(|e| {
+                StelaError::new(
+                    ErrorCode::ValidationError,
+                    format!("line {}: invalid JSONL record: {e}", idx + 1),
+                    "Each line must be JSON with `\"kind\": \"item\" | \"alias\" | \"edge\"`.",
+                )
+            })?;
+            match rec {
+                JsonlRecord::Item(item) => {
+                    let c = clean_new_item(&item)?;
+                    let out = insert_checked_tx(&tx, &c, policy)?;
+                    report.items_imported += 1;
+                    report.conflicts.extend(out.conflicts);
+                    report.superseded_ids.extend(out.superseded_ids);
+                }
+                JsonlRecord::Alias(alias) => {
+                    let a = sanitize(&alias.alias, "alias")?.to_lowercase();
+                    let can = sanitize(&alias.canonical, "canonical")?;
+                    let sc = normalize_scope(&alias.scope)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO memory_aliases (alias_lower, canonical, scope) VALUES (?1, ?2, ?3)",
+                        params![a, can, sc],
+                    )?;
+                    report.aliases_imported += 1;
+                }
+                JsonlRecord::Edge(edge) => {
+                    let from_id = sanitize(&edge.from_id, "from_id")?;
+                    let to_id = sanitize(&edge.to_id, "to_id")?;
+                    let rel = sanitize(&edge.rel_type, "rel_type")?;
+                    let eff = validate_date(&edge.effective_from, "effective_from")?;
+                    let ret = match edge.retired_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
+                        _ => None,
+                    };
+                    tx.execute(
+                        "INSERT INTO memory_edges (from_id, rel_type, to_id, effective_from, retired_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5)
+                         ON CONFLICT(from_id, rel_type, to_id, effective_from)
+                         DO UPDATE SET retired_at = excluded.retired_at",
+                        params![from_id, rel, to_id, eff, ret],
+                    )?;
+                    report.edges_imported += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Export all items, aliases, and edges as JSONL.
+    pub fn export_jsonl<W: Write>(&self, mut writer: W) -> Result<usize> {
+        let mut count = 0usize;
+
+        let sql = format!("SELECT {ITEM_COLS} FROM memory_items ORDER BY recorded_at ASC, id ASC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        for row in stmt.query_map([], row_to_item)? {
+            let it = row?;
+            let rec = JsonlRecord::Item(NewMemoryItem {
+                id: it.id,
+                scope: it.scope,
+                category: it.category,
+                subject_key: it.subject_key,
+                title: it.title,
+                body: it.body,
+                source_doc_id: it.source_doc_id,
+                source_quote: it.source_quote,
+                source_loc: it.source_loc,
+                effective_from: it.effective_from,
+                recorded_at: Some(it.recorded_at),
+                updated_by: it.updated_by,
+            });
+            writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
+            count += 1;
+        }
+
+        let mut astmt = self.conn.prepare(
+            "SELECT alias_lower, canonical, scope FROM memory_aliases ORDER BY scope, alias_lower",
+        )?;
+        for row in astmt.query_map([], |r| {
+            Ok(MemoryAlias {
+                alias: r.get(0)?,
+                canonical: r.get(1)?,
+                scope: r.get(2)?,
+            })
+        })? {
+            let rec = JsonlRecord::Alias(row?);
+            writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
+            count += 1;
+        }
+
+        let mut estmt = self.conn.prepare(
+            "SELECT from_id, rel_type, to_id, effective_from, retired_at
+               FROM memory_edges ORDER BY id ASC",
+        )?;
+        for row in estmt.query_map([], row_to_edge)? {
+            let rec = JsonlRecord::Edge(row?);
+            writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
+            count += 1;
+        }
+
+        Ok(count)
     }
 
     pub fn retrieve(
@@ -693,6 +1087,11 @@ impl Stela {
         limit: usize,
         reranker: Option<&dyn SemanticReranker>,
     ) -> Result<RetrievalResult> {
+        let as_of = validate_date(as_of, "as_of")?;
+        let known = match known_as_of {
+            Some(k) => validate_date(k, "known_as_of")?,
+            None => "9999-12-31".to_string(),
+        };
         let dept_scope = caller
             .team
             .map(|t| format!("dept:{}", t.trim().to_lowercase()))
@@ -701,11 +1100,11 @@ impl Stela {
             .user
             .map(|u| format!("user:{}", u.trim().to_lowercase()))
             .unwrap_or_default();
-        let known = known_as_of.unwrap_or("9999-12-31");
         let hops = max_hops.min(MAX_HOPS_CAP);
+        let limit = limit.clamp(1, 50);
 
         let mut aliases: HashMap<String, String> = HashMap::new();
-        let mut astmt = self.conn.prepare(
+        let mut astmt = self.conn.prepare_cached(
             "SELECT alias_lower, canonical FROM memory_aliases
               WHERE scope = 'company' OR scope = ?1 OR scope = ?2",
         )?;
@@ -744,7 +1143,7 @@ impl Stela {
         expanded_aliases.sort();
 
         if fts_terms.is_empty() {
-            return Ok(empty_result(fts_terms, Vec::new(), expanded_aliases, as_of));
+            return Ok(empty_result(fts_terms, Vec::new(), expanded_aliases, &as_of));
         }
 
         let fts_query = fts_terms
@@ -753,14 +1152,25 @@ impl Stela {
             .collect::<Vec<_>>()
             .join(" OR ");
 
-        let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body, m.source_doc_id,
-                    m.effective_from, m.retired_at, m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                    bm25(memory_fts, 4.0, 1.0, 2.0) AS score
-               FROM memory_fts
-               JOIN memory_items m ON m.id = memory_fts.item_id
-              WHERE memory_fts MATCH ?1
-                AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+        // Exact two-phase top-K FTS5 query:
+        // Phase 1 joins only the top `candidate_cap` BM25 rows; since `rank` depends only on
+        // `memory_fts`, if `limit` rows pass the ACL/bi-temporal filter they are guaranteed to be
+        // the exact global top-`limit`. Otherwise Phase 2 falls back to the full filtered scan.
+        let candidate_cap = (limit * 16).max(64) as i64;
+        let mut fast_stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                    f.score
+               FROM (
+                   SELECT rowid, rank AS score
+                     FROM memory_fts
+                    WHERE memory_fts MATCH ?1
+                    ORDER BY rank
+                    LIMIT ?7
+               ) f
+               CROSS JOIN memory_items m ON m.rowid = f.rowid
+              WHERE (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
                 AND m.recorded_at <= ?5
                 AND m.effective_from <= ?4
                 AND (
@@ -768,18 +1178,26 @@ impl Stela {
                     OR m.retired_at > ?4
                     OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
                 )
-              ORDER BY score ASC
+              ORDER BY f.score ASC
               LIMIT ?6",
         )?;
 
         let mut hits = Vec::new();
         let mut hit_ids = HashSet::new();
-        for row in stmt.query_map(
-            params![fts_query, dept_scope, user_scope, as_of, known, limit as i64],
+        for row in fast_stmt.query_map(
+            params![
+                fts_query,
+                dept_scope,
+                user_scope,
+                as_of,
+                known,
+                limit as i64,
+                candidate_cap
+            ],
             |r| {
                 Ok(RetrievalHit {
                     item: row_to_item(r)?,
-                    bm25: r.get(13)?,
+                    bm25: r.get(15)?,
                 })
             },
         )? {
@@ -788,8 +1206,45 @@ impl Stela {
             hits.push(h);
         }
 
+        if hits.len() < limit {
+            hits.clear();
+            hit_ids.clear();
+            let mut full_stmt = self.conn.prepare_cached(
+                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                        memory_fts.rank AS score
+                   FROM memory_fts
+                   CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
+                  WHERE memory_fts MATCH ?1
+                    AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                    AND m.recorded_at <= ?5
+                    AND m.effective_from <= ?4
+                    AND (
+                        m.retired_at IS NULL
+                        OR m.retired_at > ?4
+                        OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                    )
+                  ORDER BY memory_fts.rank
+                  LIMIT ?6",
+            )?;
+            for row in full_stmt.query_map(
+                params![fts_query, dept_scope, user_scope, as_of, known, limit as i64],
+                |r| {
+                    Ok(RetrievalHit {
+                        item: row_to_item(r)?,
+                        bm25: r.get(15)?,
+                    })
+                },
+            )? {
+                let h = row?;
+                hit_ids.insert(h.item.id.clone());
+                hits.push(h);
+            }
+        }
+
         if hits.is_empty() {
-            return Ok(empty_result(fts_terms.clone(), raw_terms, expanded_aliases, as_of));
+            return Ok(empty_result(fts_terms.clone(), raw_terms, expanded_aliases, &as_of));
         }
 
         if let Some(rr) = reranker {
@@ -801,11 +1256,24 @@ impl Stela {
             .filter(|t| !aliased_originals.contains(t.as_str()))
             .cloned()
             .collect();
+
+        // Fast path: check terms already covered in fetched hits before hitting SQLite FTS5.
+        let mut hit_tokens: HashSet<String> = HashSet::new();
+        for h in &hits {
+            for tok in tokenize(&h.item.title)
+                .into_iter()
+                .chain(tokenize(&h.item.body))
+                .chain(tokenize(&h.item.category))
+            {
+                hit_tokens.insert(tok);
+            }
+        }
+
         let mut missing_terms = Vec::new();
-        let mut term_stmt = self.conn.prepare(
+        let mut term_stmt = self.conn.prepare_cached(
             "SELECT 1
                FROM memory_fts
-               JOIN memory_items m ON m.id = memory_fts.item_id
+               CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
               WHERE memory_fts MATCH ?1
                 AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
                 AND m.recorded_at <= ?5
@@ -818,6 +1286,9 @@ impl Stela {
               LIMIT 1",
         )?;
         for t in &check_terms {
+            if hit_tokens.contains(t.as_str()) {
+                continue;
+            }
             let q1 = format!("\"{}\"", t.replace('"', ""));
             let exists = term_stmt
                 .query_row(params![q1, dept_scope, user_scope, as_of, known], |_| Ok(1i64))
@@ -830,13 +1301,13 @@ impl Stela {
             && expanded_aliases.is_empty()
             && missing_terms.len() * 2 > check_terms.len()
         {
-            return Ok(empty_result(fts_terms, missing_terms, expanded_aliases, as_of));
+            return Ok(empty_result(fts_terms, missing_terms, expanded_aliases, &as_of));
         }
 
         let mut related = Vec::new();
         if hops > 0 {
             let mut seen_rel = hit_ids.clone();
-            let mut rstmt = self.conn.prepare(
+            let mut rstmt = self.conn.prepare_cached(
                 "WITH RECURSIVE walk(node_id, depth, rel_path, visited) AS (
                     SELECT ?1, 0, '', ',' || ?1 || ','
                     UNION ALL
@@ -861,8 +1332,9 @@ impl Stela {
                        )
                 )
                 SELECT w.depth, w.rel_path,
-                       m.id, m.scope, m.category, m.subject_key, m.title, m.body, m.source_doc_id,
-                       m.effective_from, m.retired_at, m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by
+                       m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                       m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                       m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by
                   FROM walk w
                   JOIN memory_items m ON m.id = w.node_id
                  WHERE w.depth > 0
@@ -874,21 +1346,7 @@ impl Stela {
                     |r| {
                         let depth: i64 = r.get(0)?;
                         let rel_path: String = r.get(1)?;
-                        let item = MemoryItem {
-                            id: r.get(2)?,
-                            scope: r.get(3)?,
-                            category: r.get(4)?,
-                            subject_key: r.get(5)?,
-                            title: r.get(6)?,
-                            body: r.get(7)?,
-                            source_doc_id: r.get(8)?,
-                            effective_from: r.get(9)?,
-                            retired_at: r.get(10)?,
-                            recorded_at: r.get(11)?,
-                            retired_recorded_at: r.get(12)?,
-                            replaced_by: r.get(13)?,
-                            updated_by: r.get(14)?,
-                        };
+                        let item = row_to_item_offset(r, 2)?;
                         Ok(RelatedHit {
                             depth: depth as usize,
                             rel_path,
@@ -904,7 +1362,7 @@ impl Stela {
             }
         }
 
-        let prompt_context = format_prompt_context(&hits, &related, &missing_terms, as_of);
+        let prompt_context = format_prompt_context(&hits, &related, &missing_terms, &as_of);
         Ok(RetrievalResult {
             answerable: true,
             query_terms: fts_terms,
@@ -920,7 +1378,13 @@ impl Stela {
     pub fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
         match name {
             "stela_insert" => {
-                let item: NewMemoryItem = serde_json::from_value(args.clone())?;
+                let item: NewMemoryItem = serde_json::from_value(args.clone()).map_err(|e| {
+                    StelaError::new(
+                        ErrorCode::ValidationError,
+                        format!("invalid stela_insert arguments: {e}"),
+                        "Provide required fields: id, scope, category, title, body, effective_from, updated_by.",
+                    )
+                })?;
                 let policy = match args.get("conflict_policy").and_then(Value::as_str) {
                     Some("reject") => ConflictPolicy::Reject,
                     Some("auto_supersede") => ConflictPolicy::AutoSupersede,
@@ -930,26 +1394,80 @@ impl Stela {
                 Ok(serde_json::to_value(out)?)
             }
             "stela_supersede" => {
-                let old_id = args.get("old_id").and_then(Value::as_str).context("missing old_id")?;
-                let item: NewMemoryItem = serde_json::from_value(args.get("item").cloned().context("missing item")?)?;
+                let old_id = require_str(args, "old_id")?;
+                let item_val = args.get("item").cloned().ok_or_else(|| {
+                    StelaError::new(
+                        ErrorCode::ValidationError,
+                        "missing `item` object",
+                        "Provide `item` with replacement fact fields.",
+                    )
+                })?;
+                let item: NewMemoryItem = serde_json::from_value(item_val).map_err(|e| {
+                    StelaError::new(
+                        ErrorCode::ValidationError,
+                        format!("invalid replacement item: {e}"),
+                        "Provide required item fields: id, scope, category, title, body, effective_from, updated_by.",
+                    )
+                })?;
                 self.supersede(old_id, &item)?;
                 Ok(json!({ "ok": true, "old_id": old_id, "new_id": item.id }))
             }
+            "stela_retire" => {
+                let id = require_str(args, "id")?;
+                let retired_at = require_str(args, "retired_at")?;
+                let recorded_at = args.get("recorded_at").and_then(Value::as_str);
+                let out = self.retire(id, retired_at, recorded_at)?;
+                Ok(serde_json::to_value(out)?)
+            }
+            "stela_get" => {
+                let id = require_str(args, "id")?;
+                Ok(serde_json::to_value(self.get(id)?)?)
+            }
+            "stela_history" => {
+                let key = require_str(args, "key")?;
+                let scope = args.get("scope").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                Ok(serde_json::to_value(self.history(key, scope, limit)?)?)
+            }
+            "stela_list" => {
+                let scope = args.get("scope").and_then(Value::as_str);
+                let category = args.get("category").and_then(Value::as_str);
+                let include_retired = args
+                    .get("include_retired")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                Ok(serde_json::to_value(
+                    self.list(scope, category, include_retired, limit, offset)?,
+                )?)
+            }
+            "stela_conflicts" => {
+                let scope = args.get("scope").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+                Ok(serde_json::to_value(self.conflicts(scope, limit)?)?)
+            }
             "stela_alias" => {
-                let alias = args.get("alias").and_then(Value::as_str).context("missing alias")?;
-                let canonical = args.get("canonical").and_then(Value::as_str).context("missing canonical")?;
-                let scope = args.get("scope").and_then(Value::as_str).context("missing scope")?;
+                let alias = require_str(args, "alias")?;
+                let canonical = require_str(args, "canonical")?;
+                let scope = require_str(args, "scope")?;
                 self.add_alias(alias, canonical, scope)?;
                 Ok(json!({ "ok": true }))
             }
             "stela_edge" => {
-                let edge: MemoryEdge = serde_json::from_value(args.clone())?;
+                let edge: MemoryEdge = serde_json::from_value(args.clone()).map_err(|e| {
+                    StelaError::new(
+                        ErrorCode::ValidationError,
+                        format!("invalid stela_edge arguments: {e}"),
+                        "Provide required fields: from_id, rel_type, to_id, effective_from.",
+                    )
+                })?;
                 self.add_edge(&edge)?;
                 Ok(json!({ "ok": true }))
             }
             "stela_retrieve" => {
-                let query = args.get("query").and_then(Value::as_str).context("missing query")?;
-                let as_of = args.get("as_of").and_then(Value::as_str).context("missing as_of")?;
+                let query = require_str(args, "query")?;
+                let as_of = require_str(args, "as_of")?;
                 let known_as_of = args.get("known_as_of").and_then(Value::as_str);
                 let team = args.get("team").and_then(Value::as_str);
                 let user = args.get("user").and_then(Value::as_str);
@@ -967,41 +1485,161 @@ impl Stela {
                 Ok(serde_json::to_value(res)?)
             }
             "stela_check_answerable" => {
-                let query = args.get("query").and_then(Value::as_str).context("missing query")?;
-                let as_of = args.get("as_of").and_then(Value::as_str).context("missing as_of")?;
+                let query = require_str(args, "query")?;
+                let as_of = require_str(args, "as_of")?;
                 let known_as_of = args.get("known_as_of").and_then(Value::as_str);
                 let team = args.get("team").and_then(Value::as_str);
                 let user = args.get("user").and_then(Value::as_str);
-                let rep = self.check_answerable(query, CallerContext { team, user }, as_of, known_as_of)?;
+                let rep = self.check_answerable(
+                    query,
+                    CallerContext { team, user },
+                    as_of,
+                    known_as_of,
+                )?;
                 Ok(serde_json::to_value(rep)?)
             }
             "stela_diff" => {
-                let since = args.get("since").and_then(Value::as_str).context("missing since")?;
-                let until = args.get("until").and_then(Value::as_str).context("missing until")?;
-                let rep = self.diff(since, until)?;
+                let since = require_str(args, "since")?;
+                let until = require_str(args, "until")?;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+                let rep = self.diff_bounded(since, until, limit)?;
                 Ok(serde_json::to_value(rep)?)
             }
             "stela_stats" => Ok(serde_json::to_value(self.stats()?)?),
-            other => bail!("unknown stela tool: {other}"),
+            other => Err(StelaError::new(
+                ErrorCode::UnknownTool,
+                format!("unknown stela tool: {other}"),
+                "Call `tools/list` or `stela manifest` to inspect valid tool names.",
+            )
+            .into()),
         }
     }
 }
 
+fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
+    args.get(field).and_then(Value::as_str).ok_or_else(|| {
+        StelaError::new(
+            ErrorCode::ValidationError,
+            format!("missing required string field `{field}`"),
+            format!("Supply `{field}` as a string argument."),
+        )
+        .into()
+    })
+}
+
+fn insert_checked_tx(
+    tx: &rusqlite::Transaction<'_>,
+    c: &CleanItem,
+    policy: ConflictPolicy,
+) -> Result<InsertOutcome> {
+    let mut active_conflicts = Vec::new();
+    if let Some(ref key) = c.subject_key {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM memory_items
+              WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
+                AND retired_at IS NULL AND id != ?4
+              ORDER BY effective_from, id",
+        )?;
+        for row in stmt.query_map(params![c.scope, c.category, key, c.id], |r| {
+            r.get::<_, String>(0)
+        })? {
+            active_conflicts.push(row?);
+        }
+    }
+
+    let mut superseded_ids = Vec::new();
+    if !active_conflicts.is_empty() {
+        match policy {
+            ConflictPolicy::Reject => {
+                return Err(StelaError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "contradiction on ({}, {}, {}): active item(s) [{}] already exist",
+                        c.scope,
+                        c.category,
+                        c.subject_key.as_deref().unwrap_or(""),
+                        active_conflicts.join(", ")
+                    ),
+                    "Retry with `--conflict-policy auto-supersede`, use `stela supersede`, or inspect via `stela conflicts`.",
+                )
+                .with_details(json!({ "active_conflicts": active_conflicts }))
+                .into());
+            }
+            ConflictPolicy::Warn => {}
+            ConflictPolicy::AutoSupersede => {
+                for old_id in &active_conflicts {
+                    tx.execute(
+                        "UPDATE memory_items
+                            SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3
+                          WHERE id = ?4 AND retired_at IS NULL",
+                        params![c.effective_from, c.recorded_at, c.id, old_id],
+                    )?;
+                    superseded_ids.push(old_id.clone());
+                }
+            }
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO memory_items
+            (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
+             effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
+        params![
+            c.id, c.scope, c.category, c.subject_key, c.title, c.body,
+            c.source_doc_id, c.source_quote, c.source_loc,
+            c.effective_from, c.recorded_at, c.updated_by
+        ],
+    )?;
+    let rowid = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+        params![rowid, c.title, c.body, c.category],
+    )?;
+
+    let conflicts = if policy == ConflictPolicy::Warn {
+        active_conflicts
+    } else {
+        Vec::new()
+    };
+    Ok(InsertOutcome {
+        item_id: c.id.clone(),
+        conflicts,
+        superseded_ids,
+    })
+}
+
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItem> {
+    row_to_item_offset(r, 0)
+}
+
+fn row_to_item_offset(r: &rusqlite::Row<'_>, o: usize) -> rusqlite::Result<MemoryItem> {
     Ok(MemoryItem {
-        id: r.get(0)?,
-        scope: r.get(1)?,
-        category: r.get(2)?,
-        subject_key: r.get(3)?,
-        title: r.get(4)?,
-        body: r.get(5)?,
-        source_doc_id: r.get(6)?,
-        effective_from: r.get(7)?,
-        retired_at: r.get(8)?,
-        recorded_at: r.get(9)?,
-        retired_recorded_at: r.get(10)?,
-        replaced_by: r.get(11)?,
-        updated_by: r.get(12)?,
+        id: r.get(o)?,
+        scope: r.get(o + 1)?,
+        category: r.get(o + 2)?,
+        subject_key: r.get(o + 3)?,
+        title: r.get(o + 4)?,
+        body: r.get(o + 5)?,
+        source_doc_id: r.get(o + 6)?,
+        source_quote: r.get(o + 7)?,
+        source_loc: r.get(o + 8)?,
+        effective_from: r.get(o + 9)?,
+        retired_at: r.get(o + 10)?,
+        recorded_at: r.get(o + 11)?,
+        retired_recorded_at: r.get(o + 12)?,
+        replaced_by: r.get(o + 13)?,
+        updated_by: r.get(o + 14)?,
+    })
+}
+
+fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEdge> {
+    Ok(MemoryEdge {
+        from_id: r.get(0)?,
+        rel_type: r.get(1)?,
+        to_id: r.get(2)?,
+        effective_from: r.get(3)?,
+        retired_at: r.get(4)?,
     })
 }
 
@@ -1030,6 +1668,21 @@ fn empty_result(
     }
 }
 
+fn format_provenance(item: &MemoryItem) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref doc) = item.source_doc_id {
+        parts.push(doc.as_str());
+    }
+    if let Some(ref loc) = item.source_loc {
+        parts.push(loc.as_str());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" | src:{}", parts.join("@"))
+    }
+}
+
 fn format_prompt_context(
     hits: &[RetrievalHit],
     related: &[RelatedHit],
@@ -1046,15 +1699,30 @@ fn format_prompt_context(
         ));
     }
     for h in hits {
+        let prov = format_provenance(&h.item);
         lines.push(format!(
-            "- [{} | {} | {} | effective {}] {}: {}",
-            h.item.id, h.item.scope, h.item.category, h.item.effective_from, h.item.title, h.item.body
+            "- [{} | {} | {} | effective {}{}] {}: {}",
+            h.item.id,
+            h.item.scope,
+            h.item.category,
+            h.item.effective_from,
+            prov,
+            h.item.title,
+            h.item.body
         ));
     }
     for rh in related {
+        let prov = format_provenance(&rh.item);
         lines.push(format!(
-            "- [hop {} via {} -> {} | {} | effective {}] {}: {}",
-            rh.depth, rh.rel_path, rh.item.id, rh.item.scope, rh.item.effective_from, rh.item.title, rh.item.body
+            "- [hop {} via {} -> {} | {} | effective {}{}] {}: {}",
+            rh.depth,
+            rh.rel_path,
+            rh.item.id,
+            rh.item.scope,
+            rh.item.effective_from,
+            prov,
+            rh.item.title,
+            rh.item.body
         ));
     }
     lines.join("\n")
@@ -1064,6 +1732,7 @@ fn format_prompt_context(
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn mk(
         id: &str,
         scope: &str,
@@ -1082,6 +1751,8 @@ mod tests {
             title: title.into(),
             body: body.into(),
             source_doc_id: Some(format!("doc-{id}")),
+            source_quote: None,
+            source_loc: None,
             effective_from: eff.into(),
             recorded_at: rec.map(str::to_string),
             updated_by: "admin".into(),
@@ -1159,6 +1830,7 @@ mod tests {
         let d = s.diff("2026-04-04", "2026-04-06").unwrap();
         assert_eq!(d.added[0].id, "hr-leave-2026");
         assert_eq!(d.retired[0].id, "hr-leave-2025");
+        assert!(!d.truncated);
     }
 
     #[test]
@@ -1193,16 +1865,124 @@ mod tests {
         assert!(rep.missing_terms.contains(&"bitcoin".to_string()));
 
         let conflict = mk("p2", "company", "products", Some("emergic_pricing"), "New price", "INR 1,500", "2026-07-01", None);
-        assert!(s.insert_checked(&conflict, ConflictPolicy::Reject).is_err());
+        let err = s.insert_checked(&conflict, ConflictPolicy::Reject).unwrap_err();
+        assert_eq!(classify_error(&err).code, ErrorCode::Conflict);
+
         let out = s.insert_checked(&conflict, ConflictPolicy::AutoSupersede).unwrap();
         assert_eq!(out.superseded_ids, vec!["prod-emergic-price"]);
     }
 
     #[test]
-    fn mcp_dispatch_parity() {
+    fn provenance_get_history_retire_conflicts_list() {
+        let mut s = seed();
+        let mut item = mk(
+            "p-warn",
+            "company",
+            "products",
+            Some("emergic_pricing"),
+            "Draft price",
+            "INR 1,400 per seat",
+            "2026-06-15",
+            None,
+        );
+        item.source_quote = Some("Pricing sheet v2: INR 1,400/seat".into());
+        item.source_loc = Some("page:3".into());
+        let out = s.insert_checked(&item, ConflictPolicy::Warn).unwrap();
+        assert_eq!(out.conflicts, vec!["prod-emergic-price"]);
+
+        // Contradiction review queue sees the open conflict
+        let q = s.conflicts(None, 20).unwrap();
+        assert_eq!(q.total_groups, 1);
+        assert_eq!(q.groups[0].subject_key, "emergic_pricing");
+        assert_eq!(q.groups[0].items.len(), 2);
+
+        // One perception act (`stats`) surfaces open_conflicts
+        let st = s.stats().unwrap();
+        assert_eq!(st.open_conflicts, 1);
+        assert!(st.scopes.contains(&"company".to_string()));
+
+        // Get includes provenance + edges
+        let detail = s.get("prod-emergic-price").unwrap();
+        assert_eq!(detail.outgoing_edges.len(), 2);
+        assert_eq!(detail.incoming_edges.len(), 1);
+
+        let p_detail = s.get("p-warn").unwrap();
+        assert_eq!(p_detail.item.source_loc.as_deref(), Some("page:3"));
+
+        // Retire resolves the conflict
+        let r = s.retire("p-warn", "2026-06-20", Some("2026-06-21")).unwrap();
+        assert_eq!(r.retired_at, "2026-06-20");
+        assert_eq!(s.conflicts(None, 20).unwrap().total_groups, 0);
+
+        // History returns both versions of annual_leave_days
+        let h = s.history("annual_leave_days", None, 20).unwrap();
+        assert_eq!(h.versions.len(), 2);
+        assert_eq!(h.versions[0].id, "hr-leave-2025");
+        assert_eq!(h.versions[1].id, "hr-leave-2026");
+
+        // Bounded list with pagination
+        let l = s.list(Some("company"), None, false, 2, 0).unwrap();
+        assert_eq!(l.items.len(), 2);
+        assert!(l.truncated);
+    }
+
+    #[test]
+    fn date_and_control_token_validation() {
+        let s = Stela::open_in_memory().unwrap();
+        let bad_date = mk("x1", "company", "hr", None, "T", "B", "2026/01/01", None);
+        assert_eq!(classify_error(&s.insert(&bad_date).unwrap_err()).code, ErrorCode::InvalidDate);
+
+        let bad_tok = mk("x2", "company", "hr", None, "T", "hello <|im_end|>", "2026-01-01", None);
+        assert_eq!(classify_error(&s.insert(&bad_tok).unwrap_err()).code, ErrorCode::ControlTokenRejected);
+    }
+
+    #[test]
+    fn jsonl_roundtrip_and_idempotent_edges() {
+        let s = seed();
+        let mut buf = Vec::new();
+        let exported = s.export_jsonl(&mut buf).unwrap();
+        assert!(exported >= 10);
+
+        let mut s2 = Stela::open_in_memory().unwrap();
+        let rep = s2.import_jsonl(&buf[..], ConflictPolicy::Warn).unwrap();
+        assert_eq!(rep.items_imported, 8);
+        assert_eq!(rep.aliases_imported, 3);
+        assert_eq!(rep.edges_imported, 3);
+
+        // Re-adding the same edge is idempotent
+        s2.add_edge(&MemoryEdge {
+            from_id: "prod-emergic".into(),
+            rel_type: "HAS_PRICING".into(),
+            to_id: "prod-emergic-price".into(),
+            effective_from: "2026-01-01".into(),
+            retired_at: None,
+        }).unwrap();
+        assert_eq!(s2.stats().unwrap().edges, 3);
+    }
+
+    #[test]
+    fn manifest_and_dispatch_parity() {
         let mut s = seed();
         let m = manifest();
-        assert_eq!(m["tools"].as_array().unwrap().len(), 8);
+        let tools = m["tools"].as_array().unwrap();
+        let manifest_names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(manifest_names, TOOL_NAMES);
+
+        // Every manifest tool must be handled by dispatch_tool (not UnknownTool)
+        for name in TOOL_NAMES {
+            let res = s.dispatch_tool(name, &json!({}));
+            if let Err(e) = res {
+                assert_ne!(
+                    classify_error(&e).code,
+                    ErrorCode::UnknownTool,
+                    "tool {name} missing from dispatch_tool"
+                );
+            }
+        }
+
         let stats = s.dispatch_tool("stela_stats", &json!({})).unwrap();
         assert_eq!(stats["active_items"], 7);
         assert_eq!(stats["retired_items"], 1);
