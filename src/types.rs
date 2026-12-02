@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryItem {
@@ -66,8 +67,22 @@ pub struct MemoryEdge {
     pub rel_type: String,
     pub to_id: String,
     pub effective_from: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_doc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualifiers: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceDoc {
+    pub doc_id: String,
+    pub sha256: String,
+    pub byte_len: usize,
+    pub recorded_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +143,7 @@ pub struct StoreStats {
     pub retired_items: i64,
     pub aliases: i64,
     pub edges: i64,
+    pub sources: i64,
     pub open_conflicts: i64,
     pub scopes: Vec<String>,
     pub categories: Vec<String>,
@@ -200,6 +216,7 @@ pub struct ImportReport {
 pub struct CallerContext<'a> {
     pub team: Option<&'a str>,
     pub user: Option<&'a str>,
+    pub category: Option<&'a str>,
 }
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.

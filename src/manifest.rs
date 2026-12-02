@@ -10,6 +10,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "stela_history",
     "stela_list",
     "stela_conflicts",
+    "stela_source",
     "stela_alias",
     "stela_edge",
     "stela_retrieve",
@@ -44,7 +45,8 @@ pub fn manifest() -> Value {
                         "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
                         "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
                         "updated_by": { "type": "string" },
-                        "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] }
+                        "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] },
+                        "expected_active_id": { "type": "string", "description": "Optimistic concurrency guard: require this exact active ID for (scope, category, subject_key) before writing" }
                     }
                 }
             },
@@ -129,6 +131,20 @@ pub fn manifest() -> Value {
                 }
             },
             {
+                "name": "stela_source",
+                "cli": "source",
+                "description": "Register a verbatim source document with SHA-256 digest so future fact/edge source_quote writes are mechanically verified against it.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["doc_id", "content", "recorded_at"],
+                    "properties": {
+                        "doc_id": { "type": "string" },
+                        "content": { "type": "string" },
+                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" }
+                    }
+                }
+            },
+            {
                 "name": "stela_alias",
                 "cli": "alias",
                 "description": "Register a scoped synonym/alias (e.g. pto -> annual leave) for deterministic query expansion.",
@@ -145,7 +161,7 @@ pub fn manifest() -> Value {
             {
                 "name": "stela_edge",
                 "cli": "edge",
-                "description": "Add a typed directed edge between two facts for cycle-safe multi-hop traversal.",
+                "description": "Add a typed directed edge between two facts with optional provenance and qualifiers for cycle-safe multi-hop traversal.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["from_id", "rel_type", "to_id", "effective_from"],
@@ -154,14 +170,17 @@ pub fn manifest() -> Value {
                         "rel_type": { "type": "string" },
                         "to_id": { "type": "string" },
                         "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
-                        "retired_at": { "type": "string", "description": "YYYY-MM-DD" }
+                        "retired_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "source_doc_id": { "type": "string" },
+                        "source_quote": { "type": "string" },
+                        "qualifiers": { "type": "object" }
                     }
                 }
             },
             {
                 "name": "stela_retrieve",
                 "cli": "retrieve",
-                "description": "Bi-temporal scoped retrieval with alias expansion, BM25 ranking, multi-hop edge walk, and LLM-free answerability check.",
+                "description": "Bi-temporal scoped retrieval with alias expansion, BM25 ranking, multi-hop edge walk, category filter, and LLM-free answerability check.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["query", "as_of"],
@@ -169,6 +188,7 @@ pub fn manifest() -> Value {
                         "query": { "type": "string" },
                         "team": { "type": "string" },
                         "user": { "type": "string" },
+                        "category": { "type": "string" },
                         "as_of": { "type": "string", "description": "Valid time YYYY-MM-DD" },
                         "known_as_of": { "type": "string", "description": "Transaction time YYYY-MM-DD" },
                         "max_hops": { "type": "integer", "minimum": 0, "maximum": 3 },
@@ -187,6 +207,7 @@ pub fn manifest() -> Value {
                         "query": { "type": "string" },
                         "team": { "type": "string" },
                         "user": { "type": "string" },
+                        "category": { "type": "string" },
                         "as_of": { "type": "string", "description": "YYYY-MM-DD" },
                         "known_as_of": { "type": "string", "description": "YYYY-MM-DD" }
                     }

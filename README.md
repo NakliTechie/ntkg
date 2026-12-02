@@ -44,8 +44,9 @@ stela --db office.sqlite history --key annual_leave_days
 stela --db office.sqlite conflicts
 stela --db office.sqlite check-answerable "Can I be reimbursed in Bitcoin?" --as-of 2026-06-01
 
-# 5. Bulk JSONL import/export or run as a stdio MCP server (13 tools from one canonical manifest)
+# 5. Bulk JSONL import/export, retrieval eval, or stdio MCP server (14 tools from one canonical manifest)
 stela --db office.sqlite export --file backup.jsonl
+stela eval
 stela --db office.sqlite mcp
 ```
 
@@ -55,7 +56,7 @@ stela --db office.sqlite mcp
 - **Full bi-temporal history:** Tracks valid time (`effective_from`/`retired_at`) and transaction time (`recorded_at`/`retired_recorded_at`), supporting `as_of`, `known_as_of`, `history`, `retire`, and bounded `diff(since, until)`.
 - **Deterministic contradiction review:** Optional `subject_key` enforces `reject`, `warn`, or `auto_supersede` per `(scope, category, subject_key)` and feeds `stela conflicts` with zero LLM calls.
 - **Multi-tenant ACLs at every hop:** `company`, `dept:<team>`, and `user:<id>` scopes are enforced across FTS5, alias lookup, and cycle-safe 1–3 hop SQLite `WITH RECURSIVE` edge traversal.
-- **Agent-ready by design:** Single perception act (`stats`), bounded outputs, value-level provenance (`source_doc_id`, `source_quote`, `source_loc`), structured error codes with remedies and CLI exit codes, and a CI-tested 13-tool manifest parity lint.
+- **Agent-ready by design:** Single perception act (`stats`), bounded outputs, verifiable SHA-256 source provenance (`stela source` + quote verification on facts and edges), edge qualifiers, optimistic concurrency (`--expected-active-id`), structured error codes with remedies and CLI exit codes, and a CI-tested 14-tool manifest parity lint.
 - **Removable AI:** LLM-free `check_answerable` + `missing_terms`, write-time control-token sanitization, and an optional feature-gated `OpenAiEmbeddingReranker` (`--features http-adapters`) that fails safe to BM25.
 
 ## Comparison
@@ -67,7 +68,7 @@ stela --db office.sqlite mcp
 | Multi-tenant ACLs | Built-in (`company` / `dept:` / `user:`) at every hop | Not built in |
 | Graph traversal | Cycle-safe 1–3 hop SQLite `WITH RECURSIVE` CTE | BFS / PageRank over graph DB |
 | LLM / vector deps | Zero in core (optional `--features http-adapters`) | Optional LLM + embeddings (`max` tier) |
-| Interfaces | Rust crate, CLI, stdio MCP (13 tools, parity-linted) | Python/TS SDK, CLI, MCP |
+| Interfaces | Rust crate, CLI, stdio MCP (14 tools, parity-linted) | Python/TS SDK, CLI, MCP |
 
 ## Benchmark
 

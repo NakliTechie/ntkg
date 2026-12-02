@@ -75,6 +75,9 @@ fn edge(from: &str, rel: &str, to: &str, eff: &str, retired: Option<&str>) -> Me
         to_id: to.into(),
         effective_from: eff.into(),
         retired_at: retired.map(str::to_string),
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
     }
 }
 
@@ -231,8 +234,8 @@ fn t09_company_visible_to_everyone_including_anonymous() {
 
     for caller in [
         CallerContext::default(),
-        CallerContext { team: Some("sales"), user: None },
-        CallerContext { team: Some("eng"), user: Some("bob") },
+        CallerContext { team: Some("sales"), user: None, category: None },
+        CallerContext { team: Some("eng"), user: Some("bob"), category: None },
     ] {
         let r = s.retrieve("Koramangala address", caller, "2026-06-01", 5).unwrap();
         assert!(r.answerable);
@@ -245,10 +248,10 @@ fn t10_dept_isolation_cross_team_denied() {
     let s = Stela::open_in_memory().unwrap();
     s.insert(&item("fin1", "dept:finance", "finance", None, "Treasury sweep", "Overnight sweep account rules", "2026-01-01")).unwrap();
 
-    let fin = s.retrieve("treasury overnight sweep", CallerContext { team: Some("finance"), user: None }, "2026-06-01", 5).unwrap();
+    let fin = s.retrieve("treasury overnight sweep", CallerContext { team: Some("finance"), user: None, category: None }, "2026-06-01", 5).unwrap();
     assert!(fin.answerable);
 
-    let eng = s.retrieve("treasury overnight sweep", CallerContext { team: Some("eng"), user: None }, "2026-06-01", 5).unwrap();
+    let eng = s.retrieve("treasury overnight sweep", CallerContext { team: Some("eng"), user: None, category: None }, "2026-06-01", 5).unwrap();
     assert!(!eng.answerable);
 
     let anon = s.retrieve("treasury overnight sweep", CallerContext::default(), "2026-06-01", 5).unwrap();
@@ -260,10 +263,10 @@ fn t11_user_isolation_cross_user_denied() {
     let s = Stela::open_in_memory().unwrap();
     s.insert(&item("u1", "user:priya", "notes", None, "Priya keyboard", "Uses split ergonomic Corne keyboard", "2026-01-01")).unwrap();
 
-    let priya = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("priya") }, "2026-06-01", 5).unwrap();
+    let priya = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("priya"), category: None }, "2026-06-01", 5).unwrap();
     assert!(priya.answerable);
 
-    let dev = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("dev") }, "2026-06-01", 5).unwrap();
+    let dev = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("dev"), category: None }, "2026-06-01", 5).unwrap();
     assert!(!dev.answerable);
 }
 
@@ -276,7 +279,7 @@ fn t12_combined_team_and_user_sees_company_dept_and_self_only() {
     s.insert(&item("k4", "user:alice", "ops", None, "Zirconium", "Alice zirconium scratchpad", "2026-01-01")).unwrap();
     s.insert(&item("k5", "user:bob", "ops", None, "Zirconium", "Bob zirconium scratchpad", "2026-01-01")).unwrap();
 
-    let res = s.retrieve("zirconium", CallerContext { team: Some("sales"), user: Some("alice") }, "2026-06-01", 10).unwrap();
+    let res = s.retrieve("zirconium", CallerContext { team: Some("sales"), user: Some("alice"), category: None }, "2026-06-01", 10).unwrap();
     let mut ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, vec!["k1", "k2", "k4"]);
@@ -289,7 +292,7 @@ fn t13_scope_case_and_whitespace_normalization() {
     let d = s.get("n1").unwrap();
     assert_eq!(d.item.scope, "dept:sales");
 
-    let r = s.retrieve("quarterly quota", CallerContext { team: Some(" SALES "), user: None }, "2026-06-01", 5).unwrap();
+    let r = s.retrieve("quarterly quota", CallerContext { team: Some(" SALES "), user: None, category: None }, "2026-06-01", 5).unwrap();
     assert!(r.answerable);
 }
 
@@ -299,11 +302,11 @@ fn t14_alias_scope_isolation_sales_alias_does_not_leak_to_it() {
     s.add_alias("eagle", "enterprise renewal", "dept:sales").unwrap();
     s.insert(&item("r1", "company", "sales", None, "Enterprise renewal", "Requires 60 day notice", "2026-01-01")).unwrap();
 
-    let sales = s.retrieve("eagle notice", CallerContext { team: Some("sales"), user: None }, "2026-06-01", 5).unwrap();
+    let sales = s.retrieve("eagle notice", CallerContext { team: Some("sales"), user: None, category: None }, "2026-06-01", 5).unwrap();
     assert!(sales.answerable);
     assert_eq!(sales.expanded_aliases, vec![("eagle".into(), "enterprise renewal".into())]);
 
-    let it = s.retrieve("eagle notice", CallerContext { team: Some("it"), user: None }, "2026-06-01", 5).unwrap();
+    let it = s.retrieve("eagle notice", CallerContext { team: Some("it"), user: None, category: None }, "2026-06-01", 5).unwrap();
     assert!(it.expanded_aliases.is_empty());
 }
 
@@ -337,7 +340,7 @@ fn t15_two_phase_topk_fallback_when_top_candidates_belong_to_other_tenant() {
     }
     s.insert_batch(&batch).unwrap();
 
-    let res = s.retrieve("quantum router", CallerContext { team: Some("sales"), user: None }, "2026-06-01", 5).unwrap();
+    let res = s.retrieve("quantum router", CallerContext { team: Some("sales"), user: None, category: None }, "2026-06-01", 5).unwrap();
     assert!(res.answerable);
     assert_eq!(res.hits.len(), 3);
     assert!(res.hits.iter().all(|h| h.item.scope == "dept:sales"));
@@ -452,10 +455,10 @@ fn t22_edge_traversal_blocks_unauthorized_intermediate_node() {
     s.add_edge(&edge("a", "LINK", "b", "2026-01-01", None)).unwrap();
     s.add_edge(&edge("b", "LINK", "c", "2026-01-01", None)).unwrap();
 
-    let sales = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("sales"), user: None }, "2026-06-01", None, 3, 5, None).unwrap();
+    let sales = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("sales"), user: None, category: None }, "2026-06-01", None, 3, 5, None).unwrap();
     assert!(sales.related.is_empty(), "sales must not traverse through dept:it node");
 
-    let it = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("it"), user: None }, "2026-06-01", None, 3, 5, None).unwrap();
+    let it = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("it"), user: None, category: None }, "2026-06-01", None, 3, 5, None).unwrap();
     assert_eq!(it.related.len(), 2);
 }
 
@@ -967,7 +970,7 @@ fn t47_mcp_protocol_initialize_tools_list_all_13_tools_and_unknown_method() {
     );
     assert_eq!(resps.len(), 3);
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "stela");
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 14);
     assert_eq!(resps[2]["error"]["code"], -32601);
 }
 
@@ -1025,4 +1028,251 @@ fn t50_mcp_ignores_notifications_initialized_without_response() {
     );
     assert_eq!(resps.len(), 1);
     assert_eq!(resps[0]["id"], 42);
+}
+
+// ============================================================================
+// 9. v0.3.0 Exocortex-inspired invariants (t51 - t60)
+// ============================================================================
+
+#[test]
+fn t51_source_registration_sha256_and_verbatim_quote_verification_passes() {
+    let s = Stela::open_in_memory().unwrap();
+    let src = s
+        .add_source(
+            "handbook-2026",
+            "Section 4: Full-time employees receive 24 days of annual leave per calendar year.",
+            "2026-01-01",
+        )
+        .unwrap();
+    assert_eq!(src.sha256.len(), 64);
+    assert_eq!(s.stats().unwrap().sources, 1);
+
+    let mut it = item("f1", "company", "hr", None, "Annual leave", "24 days", "2026-01-01");
+    it.source_doc_id = Some("handbook-2026".into());
+    it.source_quote = Some("24 days of annual leave".into());
+    s.insert(&it).unwrap();
+    assert_eq!(s.get("f1").unwrap().item.source_quote.as_deref(), Some("24 days of annual leave"));
+}
+
+#[test]
+fn t52_source_quote_mismatch_fails_closed_with_quote_mismatch_code() {
+    let mut s = Stela::open_in_memory().unwrap();
+    s.add_source("handbook-2026", "Full-time employees receive 24 days of annual leave.", "2026-01-01")
+        .unwrap();
+
+    let mut bad = item("f-bad", "company", "hr", None, "Annual leave", "30 days", "2026-01-01");
+    bad.source_doc_id = Some("handbook-2026".into());
+    bad.source_quote = Some("30 days of annual leave".into());
+    let err = s.insert_checked(&bad, ConflictPolicy::Warn).unwrap_err();
+    let se = classify_error(&err);
+    assert_eq!(se.code, ErrorCode::QuoteMismatch);
+    assert_eq!(se.code.exit_code(), 2);
+    assert!(s.get("f-bad").is_err());
+}
+
+#[test]
+fn t53_unregistered_source_doc_id_allows_lightweight_quote() {
+    let s = Stela::open_in_memory().unwrap();
+    let mut it = item("f1", "company", "hr", None, "Leave", "24 days", "2026-01-01");
+    it.source_doc_id = Some("external-pdf-not-registered".into());
+    it.source_quote = Some("Some quote from external PDF".into());
+    s.insert(&it).unwrap();
+    assert_eq!(s.get("f1").unwrap().item.source_doc_id.as_deref(), Some("external-pdf-not-registered"));
+}
+
+#[test]
+fn t54_edge_provenance_qualifiers_and_quote_verification() {
+    let s = Stela::open_in_memory().unwrap();
+    s.add_source("pricing-doc", "Enterprise discounts above 20% require CFO approval.", "2026-01-01")
+        .unwrap();
+    s.insert(&item("p1", "company", "products", None, "Enterprise", "Pricing", "2026-01-01")).unwrap();
+    s.insert(&item("p2", "company", "sales", None, "CFO approval", "Sign-off", "2026-01-01")).unwrap();
+
+    // Hallucinated edge quote must fail closed
+    let bad_edge = MemoryEdge {
+        from_id: "p1".into(),
+        rel_type: "REQUIRES".into(),
+        to_id: "p2".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        source_doc_id: Some("pricing-doc".into()),
+        source_quote: Some("above 50% require CEO approval".into()),
+        qualifiers: None,
+    };
+    assert_eq!(classify_error(&s.add_edge(&bad_edge).unwrap_err()).code, ErrorCode::QuoteMismatch);
+
+    // Exact quote + qualifiers succeeds and round-trips through get()
+    let good_edge = MemoryEdge {
+        from_id: "p1".into(),
+        rel_type: "REQUIRES".into(),
+        to_id: "p2".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        source_doc_id: Some("pricing-doc".into()),
+        source_quote: Some("above 20% require CFO approval".into()),
+        qualifiers: Some(json!({"threshold_pct": 20, "region": "global"})),
+    };
+    s.add_edge(&good_edge).unwrap();
+    let det = s.get("p1").unwrap();
+    assert_eq!(det.outgoing_edges.len(), 1);
+    assert_eq!(det.outgoing_edges[0].source_doc_id.as_deref(), Some("pricing-doc"));
+    assert_eq!(det.outgoing_edges[0].qualifiers, Some(json!({"threshold_pct": 20, "region": "global"})));
+}
+
+#[test]
+fn t55_punctuation_and_non_latin_alias_matching() {
+    let s = Stela::open_in_memory().unwrap();
+    s.add_alias("c++", "cpp systems", "company").unwrap();
+    s.add_alias("r&d", "research development", "company").unwrap();
+    s.add_alias("p/e", "price earnings", "company").unwrap();
+    s.add_alias("有給", "annual leave", "company").unwrap();
+    s.add_alias("c", "carbon", "company").unwrap();
+
+    s.insert(&item("cpp1", "company", "eng", None, "CPP systems", "Modern Cpp20 guidelines", "2026-01-01")).unwrap();
+    s.insert(&item("rd1", "company", "finance", None, "Research development", "Tax credit for research development", "2026-01-01")).unwrap();
+    s.insert(&item("pe1", "company", "finance", None, "Price earnings", "Target price earnings multiple", "2026-01-01")).unwrap();
+    s.insert(&item("lv1", "company", "hr", None, "Annual leave", "24 days annual leave", "2026-01-01")).unwrap();
+    s.insert(&item("cb1", "company", "ops", None, "Carbon", "Carbon neutral goal", "2026-01-01")).unwrap();
+
+    let r_cpp = s.retrieve("What are our c++ guidelines?", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(r_cpp.answerable);
+    assert_eq!(r_cpp.hits[0].item.id, "cpp1");
+
+    let r_rd = s.retrieve("r&d tax credit", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(r_rd.answerable);
+    assert_eq!(r_rd.hits[0].item.id, "rd1");
+
+    let r_pe = s.retrieve("target p/e multiple", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(r_pe.answerable);
+    assert_eq!(r_pe.hits[0].item.id, "pe1");
+
+    let r_jp = s.retrieve("有給", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(r_jp.answerable);
+    assert_eq!(r_jp.hits[0].item.id, "lv1");
+
+    // Single-letter alias "c" must NOT match inside "cat"
+    let r_cat = s.retrieve("cat", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(!r_cat.answerable);
+}
+
+#[test]
+fn t56_optimistic_concurrency_cas_expected_active_id_prevents_lost_update() {
+    let mut s = Stela::open_in_memory().unwrap();
+    s.insert(&item("v1", "company", "hr", Some("leave"), "Leave v1", "18 days", "2025-01-01")).unwrap();
+
+    // Agent A supersedes v1 -> v2 with expected_active_id = "v1" (succeeds)
+    let out_a = s
+        .insert_checked_cas(
+            &item("v2", "company", "hr", Some("leave"), "Leave v2", "22 days", "2026-01-01"),
+            ConflictPolicy::AutoSupersede,
+            Some("v1"),
+        )
+        .unwrap();
+    assert_eq!(out_a.superseded_ids, vec!["v1"]);
+
+    // Agent B tries to supersede stale "v1" -> "v3" (must fail closed with Conflict!)
+    let err_b = s
+        .insert_checked_cas(
+            &item("v3", "company", "hr", Some("leave"), "Leave v3", "24 days", "2026-02-01"),
+            ConflictPolicy::AutoSupersede,
+            Some("v1"),
+        )
+        .unwrap_err();
+    let se = classify_error(&err_b);
+    assert_eq!(se.code, ErrorCode::Conflict);
+    assert_eq!(se.details.unwrap()["actual_active_ids"], json!(["v2"]));
+    assert!(s.get("v3").is_err());
+}
+
+#[test]
+fn t57_category_filter_on_retrieve_and_check_answerable() {
+    let s = Stela::open_in_memory().unwrap();
+    s.insert(&item("hr1", "company", "hr", None, "Travel policy", "Economy flights reimbursed", "2026-01-01")).unwrap();
+    s.insert(&item("fin1", "company", "finance", None, "Travel budget", "Charge flights to cost center 402", "2026-01-01")).unwrap();
+
+    let hr_res = s
+        .retrieve("travel flights", CallerContext { category: Some("hr"), ..Default::default() }, "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(hr_res.hits.len(), 1);
+    assert_eq!(hr_res.hits[0].item.id, "hr1");
+
+    let fin_res = s
+        .retrieve("travel flights", CallerContext { category: Some("finance"), ..Default::default() }, "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(fin_res.hits.len(), 1);
+    assert_eq!(fin_res.hits[0].item.id, "fin1");
+
+    let legal_chk = s
+        .check_answerable("travel flights", CallerContext { category: Some("legal"), ..Default::default() }, "2026-06-01", None)
+        .unwrap();
+    assert!(!legal_chk.answerable);
+}
+
+#[test]
+fn t58_v020_edge_table_auto_migrates_provenance_columns() {
+    let td = TempDir::new("v020-edge-mig");
+    let db = td.db("v020.sqlite");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE memory_items (
+                id TEXT PRIMARY KEY, scope TEXT NOT NULL, category TEXT NOT NULL,
+                subject_key TEXT, title TEXT NOT NULL, body TEXT NOT NULL,
+                source_doc_id TEXT, source_quote TEXT, source_loc TEXT,
+                effective_from TEXT NOT NULL, retired_at TEXT, recorded_at TEXT NOT NULL,
+                retired_recorded_at TEXT, replaced_by TEXT, updated_by TEXT NOT NULL
+            );
+            CREATE TABLE memory_edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_id TEXT NOT NULL, rel_type TEXT NOT NULL, to_id TEXT NOT NULL,
+                effective_from TEXT NOT NULL, retired_at TEXT
+            );
+            INSERT INTO memory_items VALUES ('a','company','hr',NULL,'A','Body A',NULL,NULL,NULL,'2026-01-01',NULL,'2026-01-01',NULL,NULL,'u');
+            INSERT INTO memory_items VALUES ('b','company','hr',NULL,'B','Body B',NULL,NULL,NULL,'2026-01-01',NULL,'2026-01-01',NULL,NULL,'u');
+            INSERT INTO memory_edges (from_id, rel_type, to_id, effective_from, retired_at) VALUES ('a','LINKS','b','2026-01-01',NULL);
+            ",
+        )
+        .unwrap();
+    }
+    let s = Stela::open(&db).unwrap();
+    let d = s.get("a").unwrap();
+    assert_eq!(d.outgoing_edges.len(), 1);
+    assert_eq!(d.outgoing_edges[0].qualifiers, None);
+}
+
+#[test]
+fn t59_cli_eval_reports_perfect_hit1_mrr_and_zero_false_answerable() {
+    let out = Command::new(stela_bin()).args(["eval"]).output().unwrap();
+    assert!(out.status.success(), "eval failed: {}", String::from_utf8_lossy(&out.stderr));
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["passed"], true);
+    assert_eq!(rep["hit_at_1"], 1.0);
+    assert_eq!(rep["mrr"], 1.0);
+    assert_eq!(rep["false_answerable_rate"], 0.0);
+}
+
+#[test]
+fn t60_mcp_stela_source_edge_qualifiers_cas_and_category_end_to_end() {
+    let td = TempDir::new("mcp-v030");
+    let db = td.db("v030.sqlite");
+    let resps = run_mcp_session(
+        &db,
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stela_source","arguments":{"doc_id":"doc1","content":"Staff get 24 days leave.","recorded_at":"2026-01-01"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stela_insert","arguments":{"id":"f1","scope":"company","category":"hr","subject_key":"lv","title":"Leave","body":"24 days","source_doc_id":"doc1","source_quote":"24 days leave","effective_from":"2026-01-01","updated_by":"m"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stela_insert","arguments":{"id":"f2","scope":"company","category":"hr","subject_key":"lv","title":"Leave 2","body":"25 days","effective_from":"2026-02-01","updated_by":"m","conflict_policy":"auto_supersede","expected_active_id":"wrong-id"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stela_retrieve","arguments":{"query":"leave","category":"finance","as_of":"2026-06-01"}}}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 4);
+    assert!(resps[0]["result"].get("isError").is_none());
+    assert!(resps[1]["result"].get("isError").is_none());
+    // id=3: CAS mismatch -> conflict error
+    assert_eq!(resps[2]["result"]["isError"], true);
+    let err3: Value = serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err3["error"]["code"], "conflict");
+    // id=4: category="finance" filters out "hr" fact -> unanswerable
+    let ret4: Value = serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ret4["answerable"], false);
 }

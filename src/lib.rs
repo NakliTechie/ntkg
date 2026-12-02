@@ -14,6 +14,7 @@ pub mod error;
 pub mod manifest;
 #[cfg(feature = "http-adapters")]
 pub mod rerank;
+mod sha256;
 pub mod types;
 
 use std::collections::{HashMap, HashSet};
@@ -30,7 +31,7 @@ pub use types::{
     AnswerableReport, CallerContext, ConflictGroup, ConflictPolicy, ConflictQueueReport,
     DiffReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, JsonlRecord, ListResult,
     MemoryAlias, MemoryEdge, MemoryItem, NewMemoryItem, RelatedHit, RetireOutcome, RetrievalHit,
-    RetrievalResult, SemanticReranker, StoreStats,
+    RetrievalResult, SemanticReranker, SourceDoc, StoreStats,
 };
 
 const CONTROL: &[&str] = &[
@@ -289,13 +290,23 @@ impl Stela {
                 PRIMARY KEY (alias_lower, scope)
             );
 
+            CREATE TABLE IF NOT EXISTS memory_sources (
+                doc_id TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                content TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS memory_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 from_id TEXT NOT NULL,
                 rel_type TEXT NOT NULL,
                 to_id TEXT NOT NULL,
                 effective_from TEXT NOT NULL,
-                retired_at TEXT
+                retired_at TEXT,
+                source_doc_id TEXT,
+                source_quote TEXT,
+                qualifiers TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_edges_from_dates
                 ON memory_edges(from_id, effective_from, retired_at);
@@ -320,6 +331,27 @@ impl Stela {
         if !cols.contains("source_loc") {
             self.conn
                 .execute("ALTER TABLE memory_items ADD COLUMN source_loc TEXT", [])?;
+        }
+
+        // Additive migration for v0.1.0 / v0.2.0 databases lacking edge provenance columns.
+        let mut ecols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(memory_edges)")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                ecols.insert(row?);
+            }
+        }
+        if !ecols.contains("source_doc_id") {
+            self.conn
+                .execute("ALTER TABLE memory_edges ADD COLUMN source_doc_id TEXT", [])?;
+        }
+        if !ecols.contains("source_quote") {
+            self.conn
+                .execute("ALTER TABLE memory_edges ADD COLUMN source_quote TEXT", [])?;
+        }
+        if !ecols.contains("qualifiers") {
+            self.conn
+                .execute("ALTER TABLE memory_edges ADD COLUMN qualifiers TEXT", [])?;
         }
 
         // External-content FTS5 keyed by memory_items.rowid (no duplicate text, fast integer rowid join).
@@ -357,6 +389,32 @@ impl Stela {
         Ok(())
     }
 
+    /// Register a verbatim source document with its SHA-256 digest so future fact and edge
+    /// `source_quote` writes referencing `doc_id` are mechanically verified against `content`.
+    pub fn add_source(
+        &self,
+        doc_id: &str,
+        content: &str,
+        recorded_at: &str,
+    ) -> Result<SourceDoc> {
+        let doc_id = sanitize(doc_id, "doc_id")?;
+        let content_clean = sanitize(content, "content")?;
+        let recorded_at = validate_date(recorded_at, "recorded_at")?;
+        let digest = sha256::sha256_hex(content_clean.as_bytes());
+        let byte_len = content_clean.len();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO memory_sources (doc_id, sha256, content, recorded_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![doc_id, digest, content_clean, recorded_at],
+        )?;
+        Ok(SourceDoc {
+            doc_id,
+            sha256: digest,
+            byte_len,
+            recorded_at,
+        })
+    }
+
     pub fn add_alias(&self, alias: &str, canonical: &str, scope: &str) -> Result<()> {
         let a = sanitize(alias, "alias")?.to_lowercase();
         let c = sanitize(canonical, "canonical")?;
@@ -377,18 +435,48 @@ impl Stela {
             Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
             _ => None,
         };
+        let source_doc_id = sanitize_opt(&edge.source_doc_id, "source_doc_id")?;
+        let source_quote = sanitize_opt(&edge.source_quote, "source_quote")?;
+        verify_quote_against_source(&self.conn, source_doc_id.as_deref(), source_quote.as_deref())?;
+        let qualifiers_str = match &edge.qualifiers {
+            Some(v) => {
+                let s = serde_json::to_string(v)?;
+                let _ = sanitize(&s, "qualifiers")?;
+                Some(s)
+            }
+            None => None,
+        };
         self.conn.execute(
-            "INSERT INTO memory_edges (from_id, rel_type, to_id, effective_from, retired_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO memory_edges
+                (from_id, rel_type, to_id, effective_from, retired_at, source_doc_id, source_quote, qualifiers)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(from_id, rel_type, to_id, effective_from)
-             DO UPDATE SET retired_at = excluded.retired_at",
-            params![from_id, rel, to_id, effective_from, retired_at],
+             DO UPDATE SET
+                retired_at = excluded.retired_at,
+                source_doc_id = COALESCE(excluded.source_doc_id, memory_edges.source_doc_id),
+                source_quote = COALESCE(excluded.source_quote, memory_edges.source_quote),
+                qualifiers = COALESCE(excluded.qualifiers, memory_edges.qualifiers)",
+            params![
+                from_id,
+                rel,
+                to_id,
+                effective_from,
+                retired_at,
+                source_doc_id,
+                source_quote,
+                qualifiers_str
+            ],
         )?;
         Ok(())
     }
 
     pub fn insert(&self, item: &NewMemoryItem) -> Result<()> {
         let c = clean_new_item(item)?;
+        verify_quote_against_source(
+            &self.conn,
+            c.source_doc_id.as_deref(),
+            c.source_quote.as_deref(),
+        )?;
         self.conn.execute(
             "INSERT INTO memory_items
                 (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
@@ -423,6 +511,11 @@ impl Stela {
             )?;
             for item in items {
                 let c = clean_new_item(item)?;
+                verify_quote_against_source(
+                    &tx,
+                    c.source_doc_id.as_deref(),
+                    c.source_quote.as_deref(),
+                )?;
                 istmt.execute(params![
                     c.id, c.scope, c.category, c.subject_key, c.title, c.body,
                     c.source_doc_id, c.source_quote, c.source_loc,
@@ -441,9 +534,25 @@ impl Stela {
         item: &NewMemoryItem,
         policy: ConflictPolicy,
     ) -> Result<InsertOutcome> {
+        self.insert_checked_cas(item, policy, None)
+    }
+
+    /// Insert with contradiction policy plus an optional optimistic concurrency guard
+    /// (`expected_active_id`): if provided, fails closed with `ErrorCode::Conflict` unless the
+    /// sole active fact for `(scope, category, subject_key)` equals `expected_active_id`.
+    pub fn insert_checked_cas(
+        &mut self,
+        item: &NewMemoryItem,
+        policy: ConflictPolicy,
+        expected_active_id: Option<&str>,
+    ) -> Result<InsertOutcome> {
         let c = clean_new_item(item)?;
+        let expected = match expected_active_id {
+            Some(e) => Some(sanitize(e, "expected_active_id")?),
+            None => None,
+        };
         let tx = self.conn.transaction()?;
-        let outcome = insert_checked_tx(&tx, &c, policy)?;
+        let outcome = insert_checked_tx(&tx, &c, policy, expected.as_deref())?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -452,6 +561,11 @@ impl Stela {
         let old_id = sanitize(old_id, "old_id")?;
         let c = clean_new_item(replacement)?;
         let tx = self.conn.transaction()?;
+        verify_quote_against_source(
+            &tx,
+            c.source_doc_id.as_deref(),
+            c.source_quote.as_deref(),
+        )?;
 
         let changed = tx.execute(
             "UPDATE memory_items
@@ -572,7 +686,8 @@ impl Stela {
 
         let mut outgoing_edges = Vec::new();
         let mut ostmt = self.conn.prepare(
-            "SELECT from_id, rel_type, to_id, effective_from, retired_at
+            "SELECT from_id, rel_type, to_id, effective_from, retired_at,
+                    source_doc_id, source_quote, qualifiers
                FROM memory_edges WHERE from_id = ?1 ORDER BY effective_from, rel_type, to_id",
         )?;
         for row in ostmt.query_map(params![id], row_to_edge)? {
@@ -581,7 +696,8 @@ impl Stela {
 
         let mut incoming_edges = Vec::new();
         let mut istmt = self.conn.prepare(
-            "SELECT from_id, rel_type, to_id, effective_from, retired_at
+            "SELECT from_id, rel_type, to_id, effective_from, retired_at,
+                    source_doc_id, source_quote, qualifiers
                FROM memory_edges WHERE to_id = ?1 ORDER BY effective_from, rel_type, from_id",
         )?;
         for row in istmt.query_map(params![id], row_to_edge)? {
@@ -881,6 +997,9 @@ impl Stela {
         let edges: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM memory_edges", [], |r| r.get(0))?;
+        let sources: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_sources", [], |r| r.get(0))?;
         let open_conflicts: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM (
                 SELECT 1 FROM memory_items
@@ -917,6 +1036,7 @@ impl Stela {
             retired_items: total_items - active_items,
             aliases,
             edges,
+            sources,
             open_conflicts,
             scopes,
             categories,
@@ -955,7 +1075,7 @@ impl Stela {
             match rec {
                 JsonlRecord::Item(item) => {
                     let c = clean_new_item(&item)?;
-                    let out = insert_checked_tx(&tx, &c, policy)?;
+                    let out = insert_checked_tx(&tx, &c, policy, None)?;
                     report.items_imported += 1;
                     report.conflicts.extend(out.conflicts);
                     report.superseded_ids.extend(out.superseded_ids);
@@ -979,12 +1099,28 @@ impl Stela {
                         Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
                         _ => None,
                     };
+                    let sdoc = sanitize_opt(&edge.source_doc_id, "source_doc_id")?;
+                    let squote = sanitize_opt(&edge.source_quote, "source_quote")?;
+                    verify_quote_against_source(&tx, sdoc.as_deref(), squote.as_deref())?;
+                    let quals = match &edge.qualifiers {
+                        Some(v) => {
+                            let s = serde_json::to_string(v)?;
+                            let _ = sanitize(&s, "qualifiers")?;
+                            Some(s)
+                        }
+                        None => None,
+                    };
                     tx.execute(
-                        "INSERT INTO memory_edges (from_id, rel_type, to_id, effective_from, retired_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
+                        "INSERT INTO memory_edges
+                            (from_id, rel_type, to_id, effective_from, retired_at, source_doc_id, source_quote, qualifiers)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                          ON CONFLICT(from_id, rel_type, to_id, effective_from)
-                         DO UPDATE SET retired_at = excluded.retired_at",
-                        params![from_id, rel, to_id, eff, ret],
+                         DO UPDATE SET
+                            retired_at = excluded.retired_at,
+                            source_doc_id = COALESCE(excluded.source_doc_id, memory_edges.source_doc_id),
+                            source_quote = COALESCE(excluded.source_quote, memory_edges.source_quote),
+                            qualifiers = COALESCE(excluded.qualifiers, memory_edges.qualifiers)",
+                        params![from_id, rel, to_id, eff, ret, sdoc, squote, quals],
                     )?;
                     report.edges_imported += 1;
                 }
@@ -1037,7 +1173,8 @@ impl Stela {
         }
 
         let mut estmt = self.conn.prepare(
-            "SELECT from_id, rel_type, to_id, effective_from, retired_at
+            "SELECT from_id, rel_type, to_id, effective_from, retired_at,
+                    source_doc_id, source_quote, qualifiers
                FROM memory_edges ORDER BY id ASC",
         )?;
         for row in estmt.query_map([], row_to_edge)? {
@@ -1100,6 +1237,10 @@ impl Stela {
             .user
             .map(|u| format!("user:{}", u.trim().to_lowercase()))
             .unwrap_or_default();
+        let cat_filter: Option<String> = match caller.category {
+            Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
+            None => None,
+        };
         let hops = max_hops.min(MAX_HOPS_CAP);
         let limit = limit.clamp(1, 50);
 
@@ -1123,8 +1264,9 @@ impl Stela {
         let mut aliased_originals: HashSet<String> = HashSet::new();
 
         for (alias_k, canonical) in &aliases {
-            let matched = if alias_k.contains(' ') {
-                q_lower.contains(alias_k.as_str())
+            let has_punct_or_space = alias_k.chars().any(|c| !c.is_alphanumeric());
+            let matched = if has_punct_or_space {
+                matches_alias_phrase(&q_lower, alias_k)
             } else {
                 seen_terms.contains(alias_k.as_str())
             };
@@ -1154,8 +1296,8 @@ impl Stela {
 
         // Exact two-phase top-K FTS5 query:
         // Phase 1 joins only the top `candidate_cap` BM25 rows; since `rank` depends only on
-        // `memory_fts`, if `limit` rows pass the ACL/bi-temporal filter they are guaranteed to be
-        // the exact global top-`limit`. Otherwise Phase 2 falls back to the full filtered scan.
+        // `memory_fts`, if `limit` rows pass the ACL/bi-temporal/category filter they are
+        // guaranteed to be the exact global top-`limit`. Otherwise Phase 2 falls back to full scan.
         let candidate_cap = (limit * 16).max(64) as i64;
         let mut fast_stmt = self.conn.prepare_cached(
             "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
@@ -1171,6 +1313,7 @@ impl Stela {
                ) f
                CROSS JOIN memory_items m ON m.rowid = f.rowid
               WHERE (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                AND (?8 IS NULL OR m.category = ?8)
                 AND m.recorded_at <= ?5
                 AND m.effective_from <= ?4
                 AND (
@@ -1192,7 +1335,8 @@ impl Stela {
                 as_of,
                 known,
                 limit as i64,
-                candidate_cap
+                candidate_cap,
+                cat_filter
             ],
             |r| {
                 Ok(RetrievalHit {
@@ -1218,6 +1362,7 @@ impl Stela {
                    CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
                   WHERE memory_fts MATCH ?1
                     AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                    AND (?7 IS NULL OR m.category = ?7)
                     AND m.recorded_at <= ?5
                     AND m.effective_from <= ?4
                     AND (
@@ -1229,7 +1374,15 @@ impl Stela {
                   LIMIT ?6",
             )?;
             for row in full_stmt.query_map(
-                params![fts_query, dept_scope, user_scope, as_of, known, limit as i64],
+                params![
+                    fts_query,
+                    dept_scope,
+                    user_scope,
+                    as_of,
+                    known,
+                    limit as i64,
+                    cat_filter
+                ],
                 |r| {
                     Ok(RetrievalHit {
                         item: row_to_item(r)?,
@@ -1276,6 +1429,7 @@ impl Stela {
                CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
               WHERE memory_fts MATCH ?1
                 AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                AND (?6 IS NULL OR m.category = ?6)
                 AND m.recorded_at <= ?5
                 AND m.effective_from <= ?4
                 AND (
@@ -1291,7 +1445,10 @@ impl Stela {
             }
             let q1 = format!("\"{}\"", t.replace('"', ""));
             let exists = term_stmt
-                .query_row(params![q1, dept_scope, user_scope, as_of, known], |_| Ok(1i64))
+                .query_row(
+                    params![q1, dept_scope, user_scope, as_of, known, cat_filter],
+                    |_| Ok(1i64),
+                )
                 .is_ok();
             if !exists {
                 missing_terms.push(t.clone());
@@ -1390,7 +1547,8 @@ impl Stela {
                     Some("auto_supersede") => ConflictPolicy::AutoSupersede,
                     _ => ConflictPolicy::Warn,
                 };
-                let out = self.insert_checked(&item, policy)?;
+                let expected = args.get("expected_active_id").and_then(Value::as_str);
+                let out = self.insert_checked_cas(&item, policy, expected)?;
                 Ok(serde_json::to_value(out)?)
             }
             "stela_supersede" => {
@@ -1447,6 +1605,13 @@ impl Stela {
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
                 Ok(serde_json::to_value(self.conflicts(scope, limit)?)?)
             }
+            "stela_source" => {
+                let doc_id = require_str(args, "doc_id")?;
+                let content = require_str(args, "content")?;
+                let recorded_at = require_str(args, "recorded_at")?;
+                let out = self.add_source(doc_id, content, recorded_at)?;
+                Ok(serde_json::to_value(out)?)
+            }
             "stela_alias" => {
                 let alias = require_str(args, "alias")?;
                 let canonical = require_str(args, "canonical")?;
@@ -1471,11 +1636,12 @@ impl Stela {
                 let known_as_of = args.get("known_as_of").and_then(Value::as_str);
                 let team = args.get("team").and_then(Value::as_str);
                 let user = args.get("user").and_then(Value::as_str);
+                let category = args.get("category").and_then(Value::as_str);
                 let max_hops = args.get("max_hops").and_then(Value::as_u64).unwrap_or(2) as usize;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
                 let res = self.retrieve_bitemporal(
                     query,
-                    CallerContext { team, user },
+                    CallerContext { team, user, category },
                     as_of,
                     known_as_of,
                     max_hops,
@@ -1490,9 +1656,10 @@ impl Stela {
                 let known_as_of = args.get("known_as_of").and_then(Value::as_str);
                 let team = args.get("team").and_then(Value::as_str);
                 let user = args.get("user").and_then(Value::as_str);
+                let category = args.get("category").and_then(Value::as_str);
                 let rep = self.check_answerable(
                     query,
-                    CallerContext { team, user },
+                    CallerContext { team, user, category },
                     as_of,
                     known_as_of,
                 )?;
@@ -1527,11 +1694,70 @@ fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
     })
 }
 
+fn verify_quote_against_source(
+    conn: &Connection,
+    source_doc_id: Option<&str>,
+    source_quote: Option<&str>,
+) -> Result<()> {
+    let (Some(doc_id), Some(quote)) = (source_doc_id, source_quote) else {
+        return Ok(());
+    };
+    let stored: Option<(String, String)> = conn
+        .query_row(
+            "SELECT sha256, content FROM memory_sources WHERE doc_id = ?1",
+            params![doc_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((sha, content)) = stored {
+        if !content.contains(quote) {
+            return Err(StelaError::new(
+                ErrorCode::QuoteMismatch,
+                format!("source_quote does not appear verbatim in registered source \"{doc_id}\" (sha256:{sha})"),
+                format!("Extract an exact substring from source \"{doc_id}\" or re-register the updated source via `stela source`."),
+            )
+            .with_details(json!({ "source_doc_id": doc_id, "sha256": sha }))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn matches_alias_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let abs = start + pos;
+        let before_ok = haystack[..abs]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        let after_idx = abs + needle.len();
+        let after_ok = haystack[after_idx..]
+            .chars()
+            .next()
+            .map(|c| !c.is_alphanumeric())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
+    }
+    false
+}
+
 fn insert_checked_tx(
     tx: &rusqlite::Transaction<'_>,
     c: &CleanItem,
     policy: ConflictPolicy,
+    expected_active_id: Option<&str>,
 ) -> Result<InsertOutcome> {
+    verify_quote_against_source(tx, c.source_doc_id.as_deref(), c.source_quote.as_deref())?;
+
     let mut active_conflicts = Vec::new();
     if let Some(ref key) = c.subject_key {
         let mut stmt = tx.prepare(
@@ -1544,6 +1770,27 @@ fn insert_checked_tx(
             r.get::<_, String>(0)
         })? {
             active_conflicts.push(row?);
+        }
+    }
+
+    if let Some(exp) = expected_active_id {
+        if active_conflicts.len() != 1 || active_conflicts[0] != exp {
+            return Err(StelaError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "expected_active_id mismatch on ({}, {}, {}): expected [\"{exp}\"], found [{}]",
+                    c.scope,
+                    c.category,
+                    c.subject_key.as_deref().unwrap_or(""),
+                    active_conflicts.join(", ")
+                ),
+                "Re-read the latest version with `stela history` or `stela conflicts` and retry with the current active ID.",
+            )
+            .with_details(json!({
+                "expected_active_id": exp,
+                "actual_active_ids": active_conflicts,
+            }))
+            .into());
         }
     }
 
@@ -1634,12 +1881,17 @@ fn row_to_item_offset(r: &rusqlite::Row<'_>, o: usize) -> rusqlite::Result<Memor
 }
 
 fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEdge> {
+    let qual_raw: Option<String> = r.get(7)?;
+    let qualifiers = qual_raw.and_then(|s| serde_json::from_str(&s).ok());
     Ok(MemoryEdge {
         from_id: r.get(0)?,
         rel_type: r.get(1)?,
         to_id: r.get(2)?,
         effective_from: r.get(3)?,
         retired_at: r.get(4)?,
+        source_doc_id: r.get(5)?,
+        source_quote: r.get(6)?,
+        qualifiers,
     })
 }
 
@@ -1800,6 +2052,9 @@ mod tests {
             to_id: "prod-emergic-price".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            source_doc_id: None,
+            source_quote: None,
+            qualifiers: None,
         }).unwrap();
         s.add_edge(&MemoryEdge {
             from_id: "prod-emergic-price".into(),
@@ -1807,6 +2062,9 @@ mod tests {
             to_id: "sales-discount".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            source_doc_id: None,
+            source_quote: None,
+            qualifiers: None,
         }).unwrap();
         s.add_edge(&MemoryEdge {
             from_id: "prod-emergic-price".into(),
@@ -1814,6 +2072,9 @@ mod tests {
             to_id: "prod-emergic".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            source_doc_id: None,
+            source_quote: None,
+            qualifiers: None,
         }).unwrap();
         s
     }
@@ -1836,24 +2097,24 @@ mod tests {
     #[test]
     fn scope_acls_for_dept_and_user() {
         let s = seed();
-        let alice = s.retrieve("filter coffee oat milk", CallerContext { team: None, user: Some("alice") }, "2026-06-01", 3).unwrap();
+        let alice = s.retrieve("filter coffee oat milk", CallerContext { user: Some("alice"), ..Default::default() }, "2026-06-01", 3).unwrap();
         assert!(alice.answerable);
         assert_eq!(alice.hits[0].item.id, "user-alice-note");
 
-        let bob = s.retrieve("filter coffee oat milk", CallerContext { team: None, user: Some("bob") }, "2026-06-01", 3).unwrap();
+        let bob = s.retrieve("filter coffee oat milk", CallerContext { user: Some("bob"), ..Default::default() }, "2026-06-01", 3).unwrap();
         assert!(!bob.answerable);
 
-        let sales_usb = s.retrieve("USB removable storage", CallerContext { team: Some("sales"), user: None }, "2026-06-01", 3).unwrap();
+        let sales_usb = s.retrieve("USB removable storage", CallerContext { team: Some("sales"), ..Default::default() }, "2026-06-01", 3).unwrap();
         assert!(!sales_usb.answerable);
     }
 
     #[test]
     fn multihop_cycle_and_scope_guard() {
         let s = seed();
-        let sales = s.retrieve_bitemporal("zero cloud data egress meeting notes", CallerContext { team: Some("sales"), user: None }, "2026-06-01", None, 2, 3, None).unwrap();
+        let sales = s.retrieve_bitemporal("zero cloud data egress meeting notes", CallerContext { team: Some("sales"), ..Default::default() }, "2026-06-01", None, 2, 3, None).unwrap();
         assert!(sales.related.iter().any(|r| r.depth == 2 && r.item.id == "sales-discount"));
 
-        let it = s.retrieve_bitemporal("zero cloud data egress meeting notes", CallerContext { team: Some("it"), user: None }, "2026-06-01", None, 2, 3, None).unwrap();
+        let it = s.retrieve_bitemporal("zero cloud data egress meeting notes", CallerContext { team: Some("it"), ..Default::default() }, "2026-06-01", None, 2, 3, None).unwrap();
         assert!(!it.related.iter().any(|r| r.item.id == "sales-discount"));
     }
 
@@ -1956,6 +2217,9 @@ mod tests {
             to_id: "prod-emergic-price".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            source_doc_id: None,
+            source_quote: None,
+            qualifiers: None,
         }).unwrap();
         assert_eq!(s2.stats().unwrap().edges, 3);
     }

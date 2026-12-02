@@ -44,7 +44,7 @@ impl From<PolicyArg> for ConflictPolicy {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Insert a fact with optional contradiction policy and provenance.
+    /// Insert a fact with optional contradiction policy, CAS guard, and provenance.
     Insert {
         #[arg(long)] id: String,
         #[arg(long, default_value = "company")] scope: String,
@@ -59,6 +59,7 @@ enum Cmd {
         #[arg(long)] recorded_at: Option<String>,
         #[arg(long, default_value = "cli")] updated_by: String,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+        #[arg(long)] expected_active_id: Option<String>,
     },
     /// Atomically supersede an existing fact.
     Supersede {
@@ -105,25 +106,35 @@ enum Cmd {
         #[arg(long)] scope: Option<String>,
         #[arg(long, default_value_t = 50)] limit: usize,
     },
+    /// Register a verbatim source document (SHA-256) for mechanical quote verification.
+    Source {
+        #[arg(long)] doc_id: String,
+        #[arg(long)] content: String,
+        #[arg(long)] recorded_at: String,
+    },
     /// Register a scoped alias/synonym.
     Alias {
         #[arg(long)] alias: String,
         #[arg(long)] canonical: String,
         #[arg(long, default_value = "company")] scope: String,
     },
-    /// Add a typed directed edge between two facts.
+    /// Add a typed directed edge between two facts with optional provenance and qualifiers.
     Edge {
         #[arg(long)] from_id: String,
         #[arg(long)] rel_type: String,
         #[arg(long)] to_id: String,
         #[arg(long)] effective_from: String,
         #[arg(long)] retired_at: Option<String>,
+        #[arg(long)] source_doc_id: Option<String>,
+        #[arg(long)] source_quote: Option<String>,
+        #[arg(long)] qualifiers: Option<String>,
     },
     /// Bi-temporal scoped retrieval.
     Retrieve {
         query: String,
         #[arg(long)] team: Option<String>,
         #[arg(long)] user: Option<String>,
+        #[arg(long)] category: Option<String>,
         #[arg(long, default_value = "2099-12-31")] as_of: String,
         #[arg(long)] known_as_of: Option<String>,
         #[arg(long, default_value_t = 2)] max_hops: usize,
@@ -135,6 +146,7 @@ enum Cmd {
         query: String,
         #[arg(long)] team: Option<String>,
         #[arg(long)] user: Option<String>,
+        #[arg(long)] category: Option<String>,
         #[arg(long, default_value = "2099-12-31")] as_of: String,
         #[arg(long)] known_as_of: Option<String>,
     },
@@ -162,6 +174,8 @@ enum Cmd {
         #[arg(long, default_value_t = 10_000)] facts: usize,
         #[arg(long, default_value_t = 200)] queries: usize,
     },
+    /// Run deterministic retrieval quality evaluation (Hit@1, Hit@3, MRR, false-answerable rate).
+    Eval,
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp,
 }
@@ -220,6 +234,9 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
                 to_id: format!("fact-{:06}", i + 1),
                 effective_from: "2026-01-01".into(),
                 retired_at: None,
+                source_doc_id: None,
+                source_quote: None,
+                qualifiers: None,
             })?;
         }
     }
@@ -244,6 +261,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
             CallerContext {
                 team: Some("sales"),
                 user: None,
+                category: None,
             },
             "2026-06-01",
             None,
@@ -288,6 +306,152 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
             "query_p95_ms": (p95 * 100.0).round() / 100.0,
             "query_p99_ms": (p99 * 100.0).round() / 100.0,
             "per_query_p50_ms": per_query,
+        }))?
+    );
+    Ok(())
+}
+
+fn run_eval() -> Result<()> {
+    let mut s = Stela::open_in_memory()?;
+    s.add_alias("pto", "annual leave", "company")?;
+    s.add_alias("r&d", "research development", "company")?;
+    s.add_alias("c++", "cpp systems", "dept:eng")?;
+
+    let seed_items = [
+        ("hr-leave-2025", "company", "hr", Some("annual_leave"), "Annual leave (2025)", "18 days annual leave", "2025-01-01", None),
+        ("hr-travel", "company", "hr", None, "Travel reimbursement", "Economy flights and hotel cap INR 7500", "2026-01-01", None),
+        ("fin-travel", "company", "finance", None, "Travel budget code", "Charge domestic flights to cost center 402", "2026-01-01", None),
+        ("rd-grant", "company", "finance", None, "Research development credit", "Research and development expenses qualify for tax credit", "2026-01-01", None),
+        ("eng-cpp", "dept:eng", "eng", None, "CPP systems style", "Use Cpp20 and address sanitizer on CI", "2026-01-01", None),
+        ("sales-disc", "dept:sales", "sales", None, "Discount approval", "Discounts over 20 percent require CFO sign-off", "2026-01-01", None),
+        ("user-maya", "user:maya", "personal", None, "Maya timezone", "Maya works in IST mornings", "2026-01-01", None),
+    ];
+    for (id, sc, cat, sk, title, body, eff, rec) in seed_items {
+        s.insert(&NewMemoryItem {
+            id: id.into(),
+            scope: sc.into(),
+            category: cat.into(),
+            subject_key: sk.map(str::to_string),
+            title: title.into(),
+            body: body.into(),
+            source_doc_id: None,
+            source_quote: None,
+            source_loc: None,
+            effective_from: eff.into(),
+            recorded_at: rec.map(str::to_string),
+            updated_by: "eval".into(),
+        })?;
+    }
+    s.supersede(
+        "hr-leave-2025",
+        &NewMemoryItem {
+            id: "hr-leave-2026".into(),
+            scope: "company".into(),
+            category: "hr".into(),
+            subject_key: Some("annual_leave".into()),
+            title: "Annual leave (2026)".into(),
+            body: "24 days annual leave".into(),
+            source_doc_id: None,
+            source_quote: None,
+            source_loc: None,
+            effective_from: "2026-04-01".into(),
+            recorded_at: Some("2026-04-05".into()),
+            updated_by: "eval".into(),
+        },
+    )?;
+
+    struct Case<'a> {
+        query: &'a str,
+        team: Option<&'a str>,
+        user: Option<&'a str>,
+        category: Option<&'a str>,
+        as_of: &'a str,
+        known_as_of: Option<&'a str>,
+        expected_id: Option<&'a str>,
+    }
+
+    let cases = [
+        Case { query: "How many PTO days?", team: None, user: None, category: None, as_of: "2026-04-15", known_as_of: Some("2026-04-02"), expected_id: Some("hr-leave-2025") },
+        Case { query: "How many PTO days?", team: None, user: None, category: None, as_of: "2026-04-15", known_as_of: Some("2026-04-06"), expected_id: Some("hr-leave-2026") },
+        Case { query: "r&d tax credit", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("rd-grant") },
+        Case { query: "c++ sanitizer", team: Some("eng"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("eng-cpp") },
+        Case { query: "c++ sanitizer", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
+        Case { query: "travel flights", team: None, user: None, category: Some("hr"), as_of: "2026-06-01", known_as_of: None, expected_id: Some("hr-travel") },
+        Case { query: "travel flights", team: None, user: None, category: Some("finance"), as_of: "2026-06-01", known_as_of: None, expected_id: Some("fin-travel") },
+        Case { query: "discount CFO sign-off", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("sales-disc") },
+        Case { query: "discount CFO sign-off", team: Some("eng"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
+        Case { query: "Maya timezone IST", team: None, user: Some("maya"), category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("user-maya") },
+        Case { query: "Maya timezone IST", team: None, user: Some("other"), category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
+        Case { query: "Bitcoin reimbursement yacht", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
+    ];
+
+    let mut pos_total = 0usize;
+    let mut neg_total = 0usize;
+    let mut hit1 = 0usize;
+    let mut hit3 = 0usize;
+    let mut rr_sum = 0.0f64;
+    let mut ans_correct = 0usize;
+    let mut false_ans = 0usize;
+
+    for c in &cases {
+        let res = s.retrieve_bitemporal(
+            c.query,
+            CallerContext {
+                team: c.team,
+                user: c.user,
+                category: c.category,
+            },
+            c.as_of,
+            c.known_as_of,
+            2,
+            5,
+            None,
+        )?;
+        match c.expected_id {
+            Some(exp) => {
+                pos_total += 1;
+                if res.answerable {
+                    ans_correct += 1;
+                }
+                if let Some(rank) = res.hits.iter().position(|h| h.item.id == exp) {
+                    if rank == 0 {
+                        hit1 += 1;
+                    }
+                    if rank < 3 {
+                        hit3 += 1;
+                    }
+                    rr_sum += 1.0 / ((rank + 1) as f64);
+                }
+            }
+            None => {
+                neg_total += 1;
+                if !res.answerable {
+                    ans_correct += 1;
+                } else {
+                    false_ans += 1;
+                }
+            }
+        }
+    }
+
+    let hit_at_1 = hit1 as f64 / pos_total as f64;
+    let hit_at_3 = hit3 as f64 / pos_total as f64;
+    let mrr = rr_sum / pos_total as f64;
+    let answerable_accuracy = ans_correct as f64 / cases.len() as f64;
+    let false_answerable_rate = false_ans as f64 / neg_total as f64;
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "cases": cases.len(),
+            "positive_cases": pos_total,
+            "negative_cases": neg_total,
+            "hit_at_1": (hit_at_1 * 1000.0).round() / 1000.0,
+            "hit_at_3": (hit_at_3 * 1000.0).round() / 1000.0,
+            "mrr": (mrr * 1000.0).round() / 1000.0,
+            "answerable_accuracy": (answerable_accuracy * 1000.0).round() / 1000.0,
+            "false_answerable_rate": (false_answerable_rate * 1000.0).round() / 1000.0,
+            "passed": hit1 == pos_total && false_ans == 0 && ans_correct == cases.len(),
         }))?
     );
     Ok(())
@@ -374,6 +538,7 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Cmd::Bench { facts, queries } => return run_bench(facts, queries),
+        Cmd::Eval => return run_eval(),
         _ => {}
     }
 
@@ -393,8 +558,9 @@ fn run(cli: Cli) -> Result<()> {
             recorded_at,
             updated_by,
             conflict_policy,
+            expected_active_id,
         } => {
-            let out = store.insert_checked(
+            let out = store.insert_checked_cas(
                 &NewMemoryItem {
                     id,
                     scope,
@@ -410,6 +576,7 @@ fn run(cli: Cli) -> Result<()> {
                     updated_by,
                 },
                 conflict_policy.into(),
+                expected_active_id.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
@@ -488,6 +655,14 @@ fn run(cli: Cli) -> Result<()> {
                 serde_json::to_string_pretty(&store.conflicts(scope.as_deref(), limit)?)?
             );
         }
+        Cmd::Source {
+            doc_id,
+            content,
+            recorded_at,
+        } => {
+            let out = store.add_source(&doc_id, &content, &recorded_at)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Cmd::Alias {
             alias,
             canonical,
@@ -502,13 +677,23 @@ fn run(cli: Cli) -> Result<()> {
             to_id,
             effective_from,
             retired_at,
+            source_doc_id,
+            source_quote,
+            qualifiers,
         } => {
+            let quals = match qualifiers {
+                Some(ref raw) => Some(serde_json::from_str::<Value>(raw)?),
+                None => None,
+            };
             store.add_edge(&MemoryEdge {
                 from_id,
                 rel_type,
                 to_id,
                 effective_from,
                 retired_at,
+                source_doc_id,
+                source_quote,
+                qualifiers: quals,
             })?;
             println!("{}", json!({ "ok": true }));
         }
@@ -516,6 +701,7 @@ fn run(cli: Cli) -> Result<()> {
             query,
             team,
             user,
+            category,
             as_of,
             known_as_of,
             max_hops,
@@ -527,6 +713,7 @@ fn run(cli: Cli) -> Result<()> {
                 CallerContext {
                     team: team.as_deref(),
                     user: user.as_deref(),
+                    category: category.as_deref(),
                 },
                 &as_of,
                 known_as_of.as_deref(),
@@ -544,6 +731,7 @@ fn run(cli: Cli) -> Result<()> {
             query,
             team,
             user,
+            category,
             as_of,
             known_as_of,
         } => {
@@ -552,6 +740,7 @@ fn run(cli: Cli) -> Result<()> {
                 CallerContext {
                     team: team.as_deref(),
                     user: user.as_deref(),
+                    category: category.as_deref(),
                 },
                 &as_of,
                 known_as_of.as_deref(),
@@ -593,7 +782,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Mcp => run_mcp(store)?,
-        Cmd::Manifest | Cmd::Bench { .. } => unreachable!(),
+        Cmd::Manifest | Cmd::Bench { .. } | Cmd::Eval => unreachable!(),
     }
     Ok(())
 }

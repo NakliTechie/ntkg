@@ -11,6 +11,7 @@ pub enum ErrorCode {
     InvalidDate,
     InvalidScope,
     ControlTokenRejected,
+    QuoteMismatch,
     Conflict,
     NotFound,
     AlreadyRetired,
@@ -26,6 +27,7 @@ impl ErrorCode {
             | ErrorCode::InvalidDate
             | ErrorCode::InvalidScope
             | ErrorCode::ControlTokenRejected
+            | ErrorCode::QuoteMismatch
             | ErrorCode::UnknownTool => 2,
             ErrorCode::Conflict => 3,
             ErrorCode::NotFound | ErrorCode::AlreadyRetired => 4,
