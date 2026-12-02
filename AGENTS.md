@@ -1,8 +1,8 @@
-# stela — Agent Instructions
+# ntkg — Agent Instructions
 
 - **Tier:** Tool (single-file Rust + SQLite library, CLI, and stdio MCP server; zero external servers, removable AI).
 - **Build order:** Feature complete → Benchmark → Optimise. Never tune queries or storage before a benchmark number exists.
-- **Two doors, one core:** Every CLI subcommand and MCP tool dispatches through `Stela` in `src/lib.rs` and is declared in `manifest()`.
+- **Two doors, one core:** Every CLI subcommand and MCP tool dispatches through `Ntkg` in `src/lib.rs` and is declared in `manifest()`.
 
 ## Verification budget
 

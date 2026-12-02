@@ -1,10 +1,10 @@
 [package]
-name = "stela"
+name = "ntkg"
 version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Single-file bi-temporal knowledge graph, ontology, and MCP server over SQLite + FTS5."
-repository = "https://github.com/NakliTechie/stela"
+repository = "https://github.com/NakliTechie/ntkg"
 keywords = ["knowledge-graph", "sqlite", "fts5", "mcp", "bitemporal"]
 categories = ["database", "command-line-utilities"]
 

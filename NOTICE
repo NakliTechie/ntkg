@@ -1,7 +1,7 @@
-stela — Single-file bi-temporal knowledge graph over SQLite + FTS5.
+ntkg — Single-file bi-temporal knowledge graph over SQLite + FTS5.
 Copyright 2026 NakliTechie. Licensed under the Apache License, Version 2.0.
 
 Design inspiration:
 - hydra-db/selfgraph (Apache-2.0, https://github.com/hydra-db/selfgraph) — inspired the
   bi-temporal fact retirement, alias/ontology grounding, deterministic-first tier ladder,
-  and LLM-free check_answerable concepts. All code in stela is original clean-room Rust.
+  and LLM-free check_answerable concepts. All code in ntkg is original clean-room Rust.

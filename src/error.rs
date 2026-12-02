@@ -38,7 +38,7 @@ impl ErrorCode {
 
 /// Structured error carrying a closed code and an actionable remedy.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct StelaError {
+pub struct NtkgError {
     pub code: ErrorCode,
     pub message: String,
     pub remedy: String,
@@ -46,7 +46,7 @@ pub struct StelaError {
     pub details: Option<Value>,
 }
 
-impl StelaError {
+impl NtkgError {
     pub fn new(code: ErrorCode, message: impl Into<String>, remedy: impl Into<String>) -> Self {
         Self {
             code,
@@ -73,20 +73,20 @@ impl StelaError {
     }
 }
 
-impl fmt::Display for StelaError {
+impl fmt::Display for NtkgError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[{:?}] {} Remedy: {}", self.code, self.message, self.remedy)
     }
 }
 
-impl std::error::Error for StelaError {}
+impl std::error::Error for NtkgError {}
 
-/// Extract a `StelaError` from an `anyhow::Error` if present, otherwise wrap as `StorageError`.
-pub fn classify_error(err: &anyhow::Error) -> StelaError {
-    if let Some(se) = err.downcast_ref::<StelaError>() {
+/// Extract a `NtkgError` from an `anyhow::Error` if present, otherwise wrap as `StorageError`.
+pub fn classify_error(err: &anyhow::Error) -> NtkgError {
+    if let Some(se) = err.downcast_ref::<NtkgError>() {
         return se.clone();
     }
-    StelaError::new(
+    NtkgError::new(
         ErrorCode::StorageError,
         err.to_string(),
         "Verify the SQLite file path, permissions, and input arguments, then retry.",

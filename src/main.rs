@@ -8,17 +8,17 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
-use stela::{classify_error, CallerContext, ConflictPolicy, MemoryEdge, NewMemoryItem, Stela};
+use ntkg::{classify_error, CallerContext, ConflictPolicy, MemoryEdge, NewMemoryItem, Ntkg};
 
 #[derive(Parser)]
 #[command(
-    name = "stela",
+    name = "ntkg",
     version,
     about = "Single-file bi-temporal knowledge graph, ontology, and MCP server over SQLite + FTS5."
 )]
 struct Cli {
     /// Path to SQLite database file (created if missing).
-    #[arg(long, global = true, default_value = "stela.sqlite")]
+    #[arg(long, global = true, default_value = "ntkg.sqlite")]
     db: PathBuf,
 
     #[command(subcommand)]
@@ -181,10 +181,10 @@ enum Cmd {
 }
 
 fn run_bench(facts: usize, queries: usize) -> Result<()> {
-    let tmp_path = std::env::temp_dir().join(format!("stela-bench-{}.sqlite", std::process::id()));
+    let tmp_path = std::env::temp_dir().join(format!("ntkg-bench-{}.sqlite", std::process::id()));
     let _ = std::fs::remove_file(&tmp_path);
 
-    let mut store = Stela::open(&tmp_path)?;
+    let mut store = Ntkg::open(&tmp_path)?;
     let categories = ["hr", "holidays", "products", "sales", "it_policy"];
     let scopes = ["company", "dept:sales", "dept:it", "dept:eng", "company"];
     let topics = [
@@ -312,7 +312,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
 }
 
 fn run_eval() -> Result<()> {
-    let mut s = Stela::open_in_memory()?;
+    let mut s = Ntkg::open_in_memory()?;
     s.add_alias("pto", "annual leave", "company")?;
     s.add_alias("r&d", "research development", "company")?;
     s.add_alias("c++", "cpp systems", "dept:eng")?;
@@ -457,7 +457,7 @@ fn run_eval() -> Result<()> {
     Ok(())
 }
 
-fn run_mcp(mut store: Stela) -> Result<()> {
+fn run_mcp(mut store: Ntkg) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -486,13 +486,13 @@ fn run_mcp(mut store: Stela) -> Result<()> {
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "stela", "version": env!("CARGO_PKG_VERSION") }
+                    "serverInfo": { "name": "ntkg", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": stela::manifest()["tools"] }
+                "result": { "tools": ntkg::manifest()["tools"] }
             }),
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
@@ -534,7 +534,7 @@ fn run_mcp(mut store: Stela) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Manifest => {
-            println!("{}", serde_json::to_string_pretty(&stela::manifest())?);
+            println!("{}", serde_json::to_string_pretty(&ntkg::manifest())?);
             return Ok(());
         }
         Cmd::Bench { facts, queries } => return run_bench(facts, queries),
@@ -542,7 +542,7 @@ fn run(cli: Cli) -> Result<()> {
         _ => {}
     }
 
-    let mut store = Stela::open(&cli.db)?;
+    let mut store = Ntkg::open(&cli.db)?;
     match cli.cmd {
         Cmd::Insert {
             id,
@@ -809,7 +809,7 @@ mod tests {
     use std::collections::HashSet;
 
     /// Mechanical manifest parity lint ("two doors, one core"):
-    /// every tool declared in `stela::manifest()` must have a matching CLI subcommand.
+    /// every tool declared in `ntkg::manifest()` must have a matching CLI subcommand.
     #[test]
     fn cli_manifest_parity_lint() {
         let cmd = Cli::command();
@@ -818,9 +818,9 @@ mod tests {
             .map(|s| s.get_name().to_string())
             .collect();
 
-        let manifest = stela::manifest();
+        let manifest = ntkg::manifest();
         let tools = manifest["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), stela::TOOL_NAMES.len());
+        assert_eq!(tools.len(), ntkg::TOOL_NAMES.len());
 
         for tool in tools {
             let cli_name = tool["cli"]

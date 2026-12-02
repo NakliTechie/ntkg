@@ -3,30 +3,30 @@ use serde_json::{json, Value};
 /// Every tool exposed by both the CLI and stdio MCP server ("two doors, one core").
 /// Tests assert 1:1 parity between this list, `manifest()["tools"]`, `dispatch_tool`, and CLI subcommands.
 pub const TOOL_NAMES: &[&str] = &[
-    "stela_insert",
-    "stela_supersede",
-    "stela_retire",
-    "stela_get",
-    "stela_history",
-    "stela_list",
-    "stela_conflicts",
-    "stela_source",
-    "stela_alias",
-    "stela_edge",
-    "stela_retrieve",
-    "stela_check_answerable",
-    "stela_diff",
-    "stela_stats",
+    "ntkg_insert",
+    "ntkg_supersede",
+    "ntkg_retire",
+    "ntkg_get",
+    "ntkg_history",
+    "ntkg_list",
+    "ntkg_conflicts",
+    "ntkg_source",
+    "ntkg_alias",
+    "ntkg_edge",
+    "ntkg_retrieve",
+    "ntkg_check_answerable",
+    "ntkg_diff",
+    "ntkg_stats",
 ];
 
 /// Canonical tool manifest shared by the CLI and stdio MCP server.
 pub fn manifest() -> Value {
     json!({
-        "name": "stela",
+        "name": "ntkg",
         "version": env!("CARGO_PKG_VERSION"),
         "tools": [
             {
-                "name": "stela_insert",
+                "name": "ntkg_insert",
                 "cli": "insert",
                 "description": "Insert a fact into the bi-temporal SQLite knowledge graph with optional contradiction policy (reject, warn, auto_supersede) and value-level provenance.",
                 "inputSchema": {
@@ -51,7 +51,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_supersede",
+                "name": "ntkg_supersede",
                 "cli": "supersede",
                 "description": "Atomically retire an existing fact and insert its replacement, preserving full bi-temporal history and provenance.",
                 "inputSchema": {
@@ -64,7 +64,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_retire",
+                "name": "ntkg_retire",
                 "cli": "retire",
                 "description": "Retire an active fact without inserting a replacement, preserving bi-temporal history.",
                 "inputSchema": {
@@ -78,7 +78,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_get",
+                "name": "ntkg_get",
                 "cli": "get",
                 "description": "Fetch a single fact by ID along with its incoming and outgoing edges.",
                 "inputSchema": {
@@ -90,7 +90,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_history",
+                "name": "ntkg_history",
                 "cli": "history",
                 "description": "Return bounded bi-temporal version history for a subject_key or item ID.",
                 "inputSchema": {
@@ -104,7 +104,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_list",
+                "name": "ntkg_list",
                 "cli": "list",
                 "description": "List facts with optional scope/category filters and bounded pagination.",
                 "inputSchema": {
@@ -119,7 +119,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_conflicts",
+                "name": "ntkg_conflicts",
                 "cli": "conflicts",
                 "description": "Return the bounded contradiction review queue: active facts sharing (scope, category, subject_key).",
                 "inputSchema": {
@@ -131,7 +131,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_source",
+                "name": "ntkg_source",
                 "cli": "source",
                 "description": "Register a verbatim source document with SHA-256 digest so future fact/edge source_quote writes are mechanically verified against it.",
                 "inputSchema": {
@@ -145,7 +145,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_alias",
+                "name": "ntkg_alias",
                 "cli": "alias",
                 "description": "Register a scoped synonym/alias (e.g. pto -> annual leave) for deterministic query expansion.",
                 "inputSchema": {
@@ -159,7 +159,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_edge",
+                "name": "ntkg_edge",
                 "cli": "edge",
                 "description": "Add a typed directed edge between two facts with optional provenance and qualifiers for cycle-safe multi-hop traversal.",
                 "inputSchema": {
@@ -178,7 +178,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_retrieve",
+                "name": "ntkg_retrieve",
                 "cli": "retrieve",
                 "description": "Bi-temporal scoped retrieval with alias expansion, BM25 ranking, multi-hop edge walk, category filter, and LLM-free answerability check.",
                 "inputSchema": {
@@ -197,7 +197,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_check_answerable",
+                "name": "ntkg_check_answerable",
                 "cli": "check-answerable",
                 "description": "LLM-free answerability check returning missing terms and hit count for a scoped query.",
                 "inputSchema": {
@@ -214,7 +214,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_diff",
+                "name": "ntkg_diff",
                 "cli": "diff",
                 "description": "List facts recorded or retired between two transaction-time dates (inclusive), bounded by limit.",
                 "inputSchema": {
@@ -228,7 +228,7 @@ pub fn manifest() -> Value {
                 }
             },
             {
-                "name": "stela_stats",
+                "name": "ntkg_stats",
                 "cli": "stats",
                 "description": "One perception act: counts of active/retired facts, aliases, edges, open conflicts, scopes, categories, and latest recorded_at.",
                 "inputSchema": { "type": "object", "properties": {} }

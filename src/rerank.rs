@@ -2,7 +2,7 @@
 //! `/v1/embeddings` endpoint (remote APIs or local servers like EmbeddingGemma / llama.cpp / Ollama).
 //!
 //! Removable AI guarantee: if the endpoint is unreachable or returns an error, `rerank` leaves
-//! `stela`'s deterministic BM25 ordering intact.
+//! `ntkg`'s deterministic BM25 ordering intact.
 
 use std::time::Duration;
 
@@ -162,14 +162,14 @@ impl SemanticReranker for OpenAiEmbeddingReranker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CallerContext, NewMemoryItem, Stela};
+    use crate::{CallerContext, NewMemoryItem, Ntkg};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
 
     #[test]
     fn openai_embedding_reranker_reorders_and_fails_safe() {
-        let s = Stela::open_in_memory().unwrap();
+        let s = Ntkg::open_in_memory().unwrap();
         s.insert(&NewMemoryItem {
             id: "a".into(),
             scope: "company".into(),

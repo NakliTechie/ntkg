@@ -221,7 +221,7 @@ pub struct CallerContext<'a> {
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.
 /// Implement this trait to plug in a local embedder (e.g. EmbeddingGemma) or remote endpoint
-/// without adding ML dependencies to `stela`'s deterministic core.
+/// without adding ML dependencies to `ntkg`'s deterministic core.
 pub trait SemanticReranker {
     fn rerank(&self, query: &str, candidates: &mut Vec<RetrievalHit>);
 }

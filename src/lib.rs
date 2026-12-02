@@ -1,4 +1,4 @@
-//! `stela` — single-file bi-temporal knowledge graph, ontology, and MCP core over SQLite + FTS5.
+//! `ntkg` — single-file bi-temporal knowledge graph, ontology, and MCP core over SQLite + FTS5.
 //!
 //! Zero external servers, zero vector database required, removable AI by default:
 //! - Full bi-temporal history (`effective_from`/`retired_at` valid time + `recorded_at`/`retired_recorded_at` transaction time).
@@ -25,7 +25,7 @@ use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
-pub use error::{classify_error, ErrorCode, StelaError};
+pub use error::{classify_error, ErrorCode, NtkgError};
 pub use manifest::{manifest, TOOL_NAMES};
 pub use types::{
     AnswerableReport, CallerContext, ConflictGroup, ConflictPolicy, ConflictQueueReport,
@@ -57,14 +57,14 @@ const ITEM_COLS: &str = "id, scope, category, subject_key, title, body, source_d
     source_quote, source_loc, effective_from, retired_at, recorded_at, retired_recorded_at, \
     replaced_by, updated_by";
 
-pub struct Stela {
+pub struct Ntkg {
     conn: Connection,
 }
 
 fn sanitize(text: &str, field: &str) -> Result<String> {
     let t = text.trim();
     if t.is_empty() {
-        return Err(StelaError::new(
+        return Err(NtkgError::new(
             ErrorCode::ValidationError,
             format!("{field} cannot be empty"),
             format!("Provide a non-empty value for `{field}`."),
@@ -72,7 +72,7 @@ fn sanitize(text: &str, field: &str) -> Result<String> {
         .into());
     }
     if let Some(tok) = CONTROL.iter().find(|c| t.contains(*c)) {
-        return Err(StelaError::new(
+        return Err(NtkgError::new(
             ErrorCode::ControlTokenRejected,
             format!("{field} cannot contain chat-template control token \"{tok}\""),
             format!("Strip control tokens like \"{tok}\" from `{field}` before writing."),
@@ -91,7 +91,7 @@ fn sanitize_opt(text: &Option<String>, field: &str) -> Result<Option<String>> {
                 return Ok(None);
             }
             if let Some(tok) = CONTROL.iter().find(|c| t.contains(*c)) {
-                return Err(StelaError::new(
+                return Err(NtkgError::new(
                     ErrorCode::ControlTokenRejected,
                     format!("{field} cannot contain chat-template control token \"{tok}\""),
                     format!("Strip control tokens like \"{tok}\" from `{field}` before writing."),
@@ -119,7 +119,7 @@ pub fn validate_date(date: &str, field: &str) -> Result<String> {
             return Ok(d.to_string());
         }
     }
-    Err(StelaError::new(
+    Err(NtkgError::new(
         ErrorCode::InvalidDate,
         format!("{field} must be YYYY-MM-DD, got \"{date}\""),
         format!("Pass `{field}` as an ISO date like `2026-04-01`."),
@@ -140,7 +140,7 @@ pub fn normalize_scope(scope: &str) -> Result<String> {
             }
         }
     }
-    Err(StelaError::new(
+    Err(NtkgError::new(
         ErrorCode::InvalidScope,
         format!("scope must be \"company\", \"dept:<team>\", or \"user:<id>\", got \"{scope}\""),
         "Use `company`, `dept:<team>`, or `user:<id>` for `scope`.",
@@ -224,7 +224,7 @@ fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
     })
 }
 
-impl Stela {
+impl Ntkg {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         conn.execute_batch(
@@ -582,16 +582,16 @@ impl Stela {
                 )
                 .optional()?;
             return match exists {
-                None => Err(StelaError::new(
+                None => Err(NtkgError::new(
                     ErrorCode::NotFound,
                     format!("cannot supersede \"{old_id}\": item not found"),
-                    format!("Run `stela get --id {old_id}` or `stela list` to inspect valid IDs."),
+                    format!("Run `ntkg get --id {old_id}` or `ntkg list` to inspect valid IDs."),
                 )
                 .into()),
-                Some(_) => Err(StelaError::new(
+                Some(_) => Err(NtkgError::new(
                     ErrorCode::AlreadyRetired,
                     format!("cannot supersede \"{old_id}\": item is already retired"),
-                    format!("Run `stela history --key {old_id}` to find the active replacement ID."),
+                    format!("Run `ntkg history --key {old_id}` to find the active replacement ID."),
                 )
                 .into()),
             };
@@ -646,16 +646,16 @@ impl Stela {
                 )
                 .optional()?;
             return match exists {
-                None => Err(StelaError::new(
+                None => Err(NtkgError::new(
                     ErrorCode::NotFound,
                     format!("cannot retire \"{id}\": item not found"),
-                    "Run `stela list` to inspect existing item IDs.",
+                    "Run `ntkg list` to inspect existing item IDs.",
                 )
                 .into()),
-                Some(_) => Err(StelaError::new(
+                Some(_) => Err(NtkgError::new(
                     ErrorCode::AlreadyRetired,
                     format!("cannot retire \"{id}\": item is already retired"),
-                    format!("Run `stela get --id {id}` to inspect its retirement dates."),
+                    format!("Run `ntkg get --id {id}` to inspect its retirement dates."),
                 )
                 .into()),
             };
@@ -677,10 +677,10 @@ impl Stela {
             .query_row(&sql, params![id], row_to_item)
             .optional()?
             .ok_or_else(|| {
-                StelaError::new(
+                NtkgError::new(
                     ErrorCode::NotFound,
                     format!("item \"{id}\" not found"),
-                    "Run `stela list` or `stela retrieve` to locate existing items.",
+                    "Run `ntkg list` or `ntkg retrieve` to locate existing items.",
                 )
             })?;
 
@@ -1066,7 +1066,7 @@ impl Stela {
                 continue;
             }
             let rec: JsonlRecord = serde_json::from_str(trimmed).map_err(|e| {
-                StelaError::new(
+                NtkgError::new(
                     ErrorCode::ValidationError,
                     format!("line {}: invalid JSONL record: {e}", idx + 1),
                     "Each line must be JSON with `\"kind\": \"item\" | \"alias\" | \"edge\"`.",
@@ -1534,11 +1534,11 @@ impl Stela {
     /// Dispatch any manifest tool call by name + JSON arguments (used by MCP and programmatic callers).
     pub fn dispatch_tool(&mut self, name: &str, args: &Value) -> Result<Value> {
         match name {
-            "stela_insert" => {
+            "ntkg_insert" => {
                 let item: NewMemoryItem = serde_json::from_value(args.clone()).map_err(|e| {
-                    StelaError::new(
+                    NtkgError::new(
                         ErrorCode::ValidationError,
-                        format!("invalid stela_insert arguments: {e}"),
+                        format!("invalid ntkg_insert arguments: {e}"),
                         "Provide required fields: id, scope, category, title, body, effective_from, updated_by.",
                     )
                 })?;
@@ -1551,17 +1551,17 @@ impl Stela {
                 let out = self.insert_checked_cas(&item, policy, expected)?;
                 Ok(serde_json::to_value(out)?)
             }
-            "stela_supersede" => {
+            "ntkg_supersede" => {
                 let old_id = require_str(args, "old_id")?;
                 let item_val = args.get("item").cloned().ok_or_else(|| {
-                    StelaError::new(
+                    NtkgError::new(
                         ErrorCode::ValidationError,
                         "missing `item` object",
                         "Provide `item` with replacement fact fields.",
                     )
                 })?;
                 let item: NewMemoryItem = serde_json::from_value(item_val).map_err(|e| {
-                    StelaError::new(
+                    NtkgError::new(
                         ErrorCode::ValidationError,
                         format!("invalid replacement item: {e}"),
                         "Provide required item fields: id, scope, category, title, body, effective_from, updated_by.",
@@ -1570,24 +1570,24 @@ impl Stela {
                 self.supersede(old_id, &item)?;
                 Ok(json!({ "ok": true, "old_id": old_id, "new_id": item.id }))
             }
-            "stela_retire" => {
+            "ntkg_retire" => {
                 let id = require_str(args, "id")?;
                 let retired_at = require_str(args, "retired_at")?;
                 let recorded_at = args.get("recorded_at").and_then(Value::as_str);
                 let out = self.retire(id, retired_at, recorded_at)?;
                 Ok(serde_json::to_value(out)?)
             }
-            "stela_get" => {
+            "ntkg_get" => {
                 let id = require_str(args, "id")?;
                 Ok(serde_json::to_value(self.get(id)?)?)
             }
-            "stela_history" => {
+            "ntkg_history" => {
                 let key = require_str(args, "key")?;
                 let scope = args.get("scope").and_then(Value::as_str);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
                 Ok(serde_json::to_value(self.history(key, scope, limit)?)?)
             }
-            "stela_list" => {
+            "ntkg_list" => {
                 let scope = args.get("scope").and_then(Value::as_str);
                 let category = args.get("category").and_then(Value::as_str);
                 let include_retired = args
@@ -1600,37 +1600,37 @@ impl Stela {
                     self.list(scope, category, include_retired, limit, offset)?,
                 )?)
             }
-            "stela_conflicts" => {
+            "ntkg_conflicts" => {
                 let scope = args.get("scope").and_then(Value::as_str);
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
                 Ok(serde_json::to_value(self.conflicts(scope, limit)?)?)
             }
-            "stela_source" => {
+            "ntkg_source" => {
                 let doc_id = require_str(args, "doc_id")?;
                 let content = require_str(args, "content")?;
                 let recorded_at = require_str(args, "recorded_at")?;
                 let out = self.add_source(doc_id, content, recorded_at)?;
                 Ok(serde_json::to_value(out)?)
             }
-            "stela_alias" => {
+            "ntkg_alias" => {
                 let alias = require_str(args, "alias")?;
                 let canonical = require_str(args, "canonical")?;
                 let scope = require_str(args, "scope")?;
                 self.add_alias(alias, canonical, scope)?;
                 Ok(json!({ "ok": true }))
             }
-            "stela_edge" => {
+            "ntkg_edge" => {
                 let edge: MemoryEdge = serde_json::from_value(args.clone()).map_err(|e| {
-                    StelaError::new(
+                    NtkgError::new(
                         ErrorCode::ValidationError,
-                        format!("invalid stela_edge arguments: {e}"),
+                        format!("invalid ntkg_edge arguments: {e}"),
                         "Provide required fields: from_id, rel_type, to_id, effective_from.",
                     )
                 })?;
                 self.add_edge(&edge)?;
                 Ok(json!({ "ok": true }))
             }
-            "stela_retrieve" => {
+            "ntkg_retrieve" => {
                 let query = require_str(args, "query")?;
                 let as_of = require_str(args, "as_of")?;
                 let known_as_of = args.get("known_as_of").and_then(Value::as_str);
@@ -1650,7 +1650,7 @@ impl Stela {
                 )?;
                 Ok(serde_json::to_value(res)?)
             }
-            "stela_check_answerable" => {
+            "ntkg_check_answerable" => {
                 let query = require_str(args, "query")?;
                 let as_of = require_str(args, "as_of")?;
                 let known_as_of = args.get("known_as_of").and_then(Value::as_str);
@@ -1665,18 +1665,18 @@ impl Stela {
                 )?;
                 Ok(serde_json::to_value(rep)?)
             }
-            "stela_diff" => {
+            "ntkg_diff" => {
                 let since = require_str(args, "since")?;
                 let until = require_str(args, "until")?;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
                 let rep = self.diff_bounded(since, until, limit)?;
                 Ok(serde_json::to_value(rep)?)
             }
-            "stela_stats" => Ok(serde_json::to_value(self.stats()?)?),
-            other => Err(StelaError::new(
+            "ntkg_stats" => Ok(serde_json::to_value(self.stats()?)?),
+            other => Err(NtkgError::new(
                 ErrorCode::UnknownTool,
-                format!("unknown stela tool: {other}"),
-                "Call `tools/list` or `stela manifest` to inspect valid tool names.",
+                format!("unknown ntkg tool: {other}"),
+                "Call `tools/list` or `ntkg manifest` to inspect valid tool names.",
             )
             .into()),
         }
@@ -1685,7 +1685,7 @@ impl Stela {
 
 fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {
     args.get(field).and_then(Value::as_str).ok_or_else(|| {
-        StelaError::new(
+        NtkgError::new(
             ErrorCode::ValidationError,
             format!("missing required string field `{field}`"),
             format!("Supply `{field}` as a string argument."),
@@ -1711,10 +1711,10 @@ fn verify_quote_against_source(
         .optional()?;
     if let Some((sha, content)) = stored {
         if !content.contains(quote) {
-            return Err(StelaError::new(
+            return Err(NtkgError::new(
                 ErrorCode::QuoteMismatch,
                 format!("source_quote does not appear verbatim in registered source \"{doc_id}\" (sha256:{sha})"),
-                format!("Extract an exact substring from source \"{doc_id}\" or re-register the updated source via `stela source`."),
+                format!("Extract an exact substring from source \"{doc_id}\" or re-register the updated source via `ntkg source`."),
             )
             .with_details(json!({ "source_doc_id": doc_id, "sha256": sha }))
             .into());
@@ -1775,7 +1775,7 @@ fn insert_checked_tx(
 
     if let Some(exp) = expected_active_id {
         if active_conflicts.len() != 1 || active_conflicts[0] != exp {
-            return Err(StelaError::new(
+            return Err(NtkgError::new(
                 ErrorCode::Conflict,
                 format!(
                     "expected_active_id mismatch on ({}, {}, {}): expected [\"{exp}\"], found [{}]",
@@ -1784,7 +1784,7 @@ fn insert_checked_tx(
                     c.subject_key.as_deref().unwrap_or(""),
                     active_conflicts.join(", ")
                 ),
-                "Re-read the latest version with `stela history` or `stela conflicts` and retry with the current active ID.",
+                "Re-read the latest version with `ntkg history` or `ntkg conflicts` and retry with the current active ID.",
             )
             .with_details(json!({
                 "expected_active_id": exp,
@@ -1798,7 +1798,7 @@ fn insert_checked_tx(
     if !active_conflicts.is_empty() {
         match policy {
             ConflictPolicy::Reject => {
-                return Err(StelaError::new(
+                return Err(NtkgError::new(
                     ErrorCode::Conflict,
                     format!(
                         "contradiction on ({}, {}, {}): active item(s) [{}] already exist",
@@ -1807,7 +1807,7 @@ fn insert_checked_tx(
                         c.subject_key.as_deref().unwrap_or(""),
                         active_conflicts.join(", ")
                     ),
-                    "Retry with `--conflict-policy auto-supersede`, use `stela supersede`, or inspect via `stela conflicts`.",
+                    "Retry with `--conflict-policy auto-supersede`, use `ntkg supersede`, or inspect via `ntkg conflicts`.",
                 )
                 .with_details(json!({ "active_conflicts": active_conflicts }))
                 .into());
@@ -2011,8 +2011,8 @@ mod tests {
         }
     }
 
-    fn seed() -> Stela {
-        let mut s = Stela::open_in_memory().unwrap();
+    fn seed() -> Ntkg {
+        let mut s = Ntkg::open_in_memory().unwrap();
         s.add_alias("pto", "annual leave", "company").unwrap();
         s.add_alias("wfh", "remote work", "company").unwrap();
         s.add_alias("deck", "sales pitch", "dept:sales").unwrap();
@@ -2189,7 +2189,7 @@ mod tests {
 
     #[test]
     fn date_and_control_token_validation() {
-        let s = Stela::open_in_memory().unwrap();
+        let s = Ntkg::open_in_memory().unwrap();
         let bad_date = mk("x1", "company", "hr", None, "T", "B", "2026/01/01", None);
         assert_eq!(classify_error(&s.insert(&bad_date).unwrap_err()).code, ErrorCode::InvalidDate);
 
@@ -2204,7 +2204,7 @@ mod tests {
         let exported = s.export_jsonl(&mut buf).unwrap();
         assert!(exported >= 10);
 
-        let mut s2 = Stela::open_in_memory().unwrap();
+        let mut s2 = Ntkg::open_in_memory().unwrap();
         let rep = s2.import_jsonl(&buf[..], ConflictPolicy::Warn).unwrap();
         assert_eq!(rep.items_imported, 8);
         assert_eq!(rep.aliases_imported, 3);
@@ -2247,7 +2247,7 @@ mod tests {
             }
         }
 
-        let stats = s.dispatch_tool("stela_stats", &json!({})).unwrap();
+        let stats = s.dispatch_tool("ntkg_stats", &json!({})).unwrap();
         assert_eq!(stats["active_items"], 7);
         assert_eq!(stats["retired_items"], 1);
     }

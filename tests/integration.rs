@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 
-use stela::{
+use ntkg::{
     classify_error, CallerContext, ConflictPolicy, ErrorCode, MemoryEdge, NewMemoryItem,
-    RetrievalHit, SemanticReranker, Stela,
+    RetrievalHit, SemanticReranker, Ntkg,
 };
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -22,7 +22,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = std::env::temp_dir().join(format!(
-            "stela-itest-{}-{}-{}",
+            "ntkg-itest-{}-{}-{}",
             std::process::id(),
             label,
             n
@@ -81,8 +81,8 @@ fn edge(from: &str, rel: &str, to: &str, eff: &str, retired: Option<&str>) -> Me
     }
 }
 
-fn stela_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stela")
+fn ntkg_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ntkg")
 }
 
 // ============================================================================
@@ -91,7 +91,7 @@ fn stela_bin() -> &'static str {
 
 #[test]
 fn t01_valid_time_before_effective_from_invisible() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("p1", "company", "hr", None, "Parental leave", "26 weeks paid parental leave", "2026-05-01"))
         .unwrap();
     let res = s.retrieve("parental leave", CallerContext::default(), "2026-04-30", 5).unwrap();
@@ -101,7 +101,7 @@ fn t01_valid_time_before_effective_from_invisible() {
 
 #[test]
 fn t02_valid_time_exact_effective_from_boundary_inclusive() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("p1", "company", "hr", None, "Parental leave", "26 weeks paid parental leave", "2026-05-01"))
         .unwrap();
     let res = s.retrieve("parental leave", CallerContext::default(), "2026-05-01", 5).unwrap();
@@ -111,7 +111,7 @@ fn t02_valid_time_exact_effective_from_boundary_inclusive() {
 
 #[test]
 fn t03_valid_time_exact_retired_at_boundary_exclusive() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("p1", "company", "hr", None, "Parking stipend", "INR 2000 parking stipend", "2026-01-01"))
         .unwrap();
     s.retire("p1", "2026-06-01", None).unwrap();
@@ -127,7 +127,7 @@ fn t03_valid_time_exact_retired_at_boundary_exclusive() {
 
 #[test]
 fn t04_transaction_time_retroactive_correction_four_quadrants() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     let mut v1 = item("v1", "company", "hr", Some("pto_days"), "Annual leave", "18 days annual leave", "2025-01-01");
     v1.recorded_at = Some("2025-01-01".into());
     s.insert(&v1).unwrap();
@@ -156,7 +156,7 @@ fn t04_transaction_time_retroactive_correction_four_quadrants() {
 
 #[test]
 fn t05_future_scheduled_policy_invisible_until_effective_date() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     let mut future = item("f1", "company", "hr", None, "Four day workweek", "Fridays off starting July", "2026-07-01");
     future.recorded_at = Some("2026-03-01".into());
     s.insert(&future).unwrap();
@@ -171,7 +171,7 @@ fn t05_future_scheduled_policy_invisible_until_effective_date() {
 
 #[test]
 fn t06_retire_without_replacement_preserves_past_and_hides_future() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("shuttle", "company", "ops", None, "Office shuttle", "Free shuttle from Indiranagar metro", "2026-01-01"))
         .unwrap();
     let out = s.retire("shuttle", "2026-03-01", Some("2026-03-05")).unwrap();
@@ -191,7 +191,7 @@ fn t06_retire_without_replacement_preserves_past_and_hides_future() {
 
 #[test]
 fn t07_diff_transaction_time_window_inclusive_and_bounded_truncation() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     for i in 1..=5 {
         let mut it = item(&format!("d{i}"), "company", "ops", None, &format!("Doc {i}"), "Operational note", "2026-01-01");
         it.recorded_at = Some(format!("2026-02-0{i}"));
@@ -208,7 +208,7 @@ fn t07_diff_transaction_time_window_inclusive_and_bounded_truncation() {
 
 #[test]
 fn t08_history_three_version_chain_by_subject_key_and_by_old_id() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("v1", "company", "hr", Some("meal_cap"), "Meal cap", "INR 500", "2024-01-01")).unwrap();
     s.supersede("v1", &item("v2", "company", "hr", Some("meal_cap"), "Meal cap", "INR 700", "2025-01-01")).unwrap();
     s.supersede("v2", &item("v3", "company", "hr", Some("meal_cap"), "Meal cap", "INR 900", "2026-01-01")).unwrap();
@@ -229,7 +229,7 @@ fn t08_history_three_version_chain_by_subject_key_and_by_old_id() {
 
 #[test]
 fn t09_company_visible_to_everyone_including_anonymous() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("c1", "company", "general", None, "Office address", "Koramangala Bengaluru", "2026-01-01")).unwrap();
 
     for caller in [
@@ -245,7 +245,7 @@ fn t09_company_visible_to_everyone_including_anonymous() {
 
 #[test]
 fn t10_dept_isolation_cross_team_denied() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("fin1", "dept:finance", "finance", None, "Treasury sweep", "Overnight sweep account rules", "2026-01-01")).unwrap();
 
     let fin = s.retrieve("treasury overnight sweep", CallerContext { team: Some("finance"), user: None, category: None }, "2026-06-01", 5).unwrap();
@@ -260,7 +260,7 @@ fn t10_dept_isolation_cross_team_denied() {
 
 #[test]
 fn t11_user_isolation_cross_user_denied() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("u1", "user:priya", "notes", None, "Priya keyboard", "Uses split ergonomic Corne keyboard", "2026-01-01")).unwrap();
 
     let priya = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("priya"), category: None }, "2026-06-01", 5).unwrap();
@@ -272,7 +272,7 @@ fn t11_user_isolation_cross_user_denied() {
 
 #[test]
 fn t12_combined_team_and_user_sees_company_dept_and_self_only() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("k1", "company", "ops", None, "Zirconium", "Company zirconium guide", "2026-01-01")).unwrap();
     s.insert(&item("k2", "dept:sales", "ops", None, "Zirconium", "Sales zirconium deck", "2026-01-01")).unwrap();
     s.insert(&item("k3", "dept:it", "ops", None, "Zirconium", "IT zirconium firewall", "2026-01-01")).unwrap();
@@ -287,7 +287,7 @@ fn t12_combined_team_and_user_sees_company_dept_and_self_only() {
 
 #[test]
 fn t13_scope_case_and_whitespace_normalization() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("n1", "  DEPT:Sales  ", "sales", None, "Quota", "Quarterly quota reset", "2026-01-01")).unwrap();
     let d = s.get("n1").unwrap();
     assert_eq!(d.item.scope, "dept:sales");
@@ -298,7 +298,7 @@ fn t13_scope_case_and_whitespace_normalization() {
 
 #[test]
 fn t14_alias_scope_isolation_sales_alias_does_not_leak_to_it() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.add_alias("eagle", "enterprise renewal", "dept:sales").unwrap();
     s.insert(&item("r1", "company", "sales", None, "Enterprise renewal", "Requires 60 day notice", "2026-01-01")).unwrap();
 
@@ -312,7 +312,7 @@ fn t14_alias_scope_isolation_sales_alias_does_not_leak_to_it() {
 
 #[test]
 fn t15_two_phase_topk_fallback_when_top_candidates_belong_to_other_tenant() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     let mut batch = Vec::new();
     // 120 docs in dept:it with strong title+body match (exceeds Phase-1 candidate_cap of 80 for limit=5)
     for i in 0..120 {
@@ -352,7 +352,7 @@ fn t15_two_phase_topk_fallback_when_top_candidates_belong_to_other_tenant() {
 
 #[test]
 fn t16_one_two_and_three_hop_traversal_paths() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("n0", "company", "eng", None, "Hyperion gateway", "Entry service hyperion", "2026-01-01")).unwrap();
     s.insert(&item("n1", "company", "eng", None, "Auth proxy", "Token verifier", "2026-01-01")).unwrap();
     s.insert(&item("n2", "company", "eng", None, "Key vault", "HSM storage", "2026-01-01")).unwrap();
@@ -376,7 +376,7 @@ fn t16_one_two_and_three_hop_traversal_paths() {
 
 #[test]
 fn t17_max_hops_zero_disables_traversal() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("a", "company", "eng", None, "Helios", "Solar panel controller", "2026-01-01")).unwrap();
     s.insert(&item("b", "company", "eng", None, "Battery", "Lithium pack", "2026-01-01")).unwrap();
     s.add_edge(&edge("a", "CHARGES", "b", "2026-01-01", None)).unwrap();
@@ -387,7 +387,7 @@ fn t17_max_hops_zero_disables_traversal() {
 
 #[test]
 fn t18_max_hops_clamped_at_three_even_when_larger_requested() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     for i in 0..=5 {
         let title = if i == 0 { "Origin phoenix".to_string() } else { format!("Node {i}") };
         s.insert(&item(&format!("h{i}"), "company", "eng", None, &title, "Graph chain node", "2026-01-01")).unwrap();
@@ -402,7 +402,7 @@ fn t18_max_hops_clamped_at_three_even_when_larger_requested() {
 
 #[test]
 fn t19_cycle_and_self_loop_do_not_infinite_loop_or_duplicate() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("c1", "company", "eng", None, "Ouroboros", "Cyclic root node", "2026-01-01")).unwrap();
     s.insert(&item("c2", "company", "eng", None, "Peer", "Cyclic peer node", "2026-01-01")).unwrap();
     s.add_edge(&edge("c1", "SELF", "c1", "2026-01-01", None)).unwrap();
@@ -416,7 +416,7 @@ fn t19_cycle_and_self_loop_do_not_infinite_loop_or_duplicate() {
 
 #[test]
 fn t20_edge_valid_time_effective_from_and_retired_at_respected() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("e1", "company", "ops", None, "Kestrel", "Primary vendor", "2026-01-01")).unwrap();
     s.insert(&item("e2", "company", "ops", None, "Subcontractor", "Logistics partner", "2026-01-01")).unwrap();
     s.add_edge(&edge("e1", "USES", "e2", "2026-03-01", Some("2026-06-01"))).unwrap();
@@ -433,7 +433,7 @@ fn t20_edge_valid_time_effective_from_and_retired_at_respected() {
 
 #[test]
 fn t21_edge_traversal_blocks_retired_target_node_and_preserves_historical() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("p1", "company", "ops", None, "Obsidian", "Core service", "2026-01-01")).unwrap();
     s.insert(&item("p2", "company", "ops", None, "Legacy cache", "Memcached cluster", "2026-01-01")).unwrap();
     s.add_edge(&edge("p1", "DEPENDS_ON", "p2", "2026-01-01", None)).unwrap();
@@ -448,7 +448,7 @@ fn t21_edge_traversal_blocks_retired_target_node_and_preserves_historical() {
 
 #[test]
 fn t22_edge_traversal_blocks_unauthorized_intermediate_node() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("a", "company", "ops", None, "Cobalt", "Public overview", "2026-01-01")).unwrap();
     s.insert(&item("b", "dept:it", "ops", None, "Secret bridge", "IT-only bridge", "2026-01-01")).unwrap();
     s.insert(&item("c", "company", "ops", None, "Downstream", "Company downstream", "2026-01-01")).unwrap();
@@ -468,7 +468,7 @@ fn t22_edge_traversal_blocks_unauthorized_intermediate_node() {
 
 #[test]
 fn t23_conflict_policy_reject_returns_conflict_code_and_details() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("a1", "company", "hr", Some("probation"), "Probation", "3 months", "2026-01-01")).unwrap();
     let err = s
         .insert_checked(&item("a2", "company", "hr", Some("probation"), "Probation", "6 months", "2026-02-01"), ConflictPolicy::Reject)
@@ -482,7 +482,7 @@ fn t23_conflict_policy_reject_returns_conflict_code_and_details() {
 
 #[test]
 fn t24_conflict_policy_warn_records_both_and_populates_conflicts_queue() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("a1", "company", "hr", Some("probation"), "Probation", "3 months", "2026-01-01")).unwrap();
     let out = s
         .insert_checked(&item("a2", "company", "hr", Some("probation"), "Probation", "6 months", "2026-02-01"), ConflictPolicy::Warn)
@@ -497,7 +497,7 @@ fn t24_conflict_policy_warn_records_both_and_populates_conflicts_queue() {
 
 #[test]
 fn t25_conflict_policy_auto_supersede_retires_all_active_conflicts() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("a1", "company", "hr", Some("probation"), "P1", "3 months", "2026-01-01")).unwrap();
     s.insert_checked(&item("a2", "company", "hr", Some("probation"), "P2", "4 months", "2026-02-01"), ConflictPolicy::Warn).unwrap();
 
@@ -512,7 +512,7 @@ fn t25_conflict_policy_auto_supersede_retires_all_active_conflicts() {
 
 #[test]
 fn t26_same_subject_key_different_scopes_or_categories_do_not_conflict() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("x1", "company", "hr", Some("cap"), "T", "B", "2026-01-01")).unwrap();
     s.insert_checked(&item("x2", "dept:sales", "hr", Some("cap"), "T", "B", "2026-01-01"), ConflictPolicy::Reject).unwrap();
     s.insert_checked(&item("x3", "company", "finance", Some("cap"), "T", "B", "2026-01-01"), ConflictPolicy::Reject).unwrap();
@@ -521,7 +521,7 @@ fn t26_same_subject_key_different_scopes_or_categories_do_not_conflict() {
 
 #[test]
 fn t27_conflicts_queue_scope_filter_and_bounded_truncation() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     for g in 0..3 {
         let sk = format!("key_{g}");
         s.insert(&item(&format!("c{g}a"), "company", "hr", Some(&sk), "A", "A", "2026-01-01")).unwrap();
@@ -541,7 +541,7 @@ fn t27_conflicts_queue_scope_filter_and_bounded_truncation() {
 
 #[test]
 fn t28_supersede_missing_or_already_retired_returns_typed_errors() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     let e_missing = s
         .supersede("ghost", &item("n1", "company", "hr", None, "T", "B", "2026-01-01"))
         .unwrap_err();
@@ -565,7 +565,7 @@ fn t28_supersede_missing_or_already_retired_returns_typed_errors() {
 
 #[test]
 fn t29_rejects_all_chat_template_control_tokens_across_fields() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     let tokens = ["<|im_start|>", "|>", "<think>", "</think>", "<start_of_turn>", "<end_of_turn>", "[INST]", "[/INST]", "<s>", "</s>"];
     for (idx, tok) in tokens.iter().enumerate() {
         let bad_body = item(&format!("b{idx}"), "company", "hr", None, "Title", &format!("Inject {tok} now"), "2026-01-01");
@@ -588,7 +588,7 @@ fn t29_rejects_all_chat_template_control_tokens_across_fields() {
 
 #[test]
 fn t30_rejects_malformed_dates_month_day_and_format() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     for bad in ["2026-13-01", "2026-00-10", "2026-01-32", "2026/01/01", "26-01-01", "not-a-date", "2026-1-1"] {
         let it = item("d", "company", "hr", None, "T", "B", bad);
         assert_eq!(classify_error(&s.insert(&it).unwrap_err()).code, ErrorCode::InvalidDate, "date `{bad}` should fail");
@@ -601,7 +601,7 @@ fn t30_rejects_malformed_dates_month_day_and_format() {
 
 #[test]
 fn t31_rejects_invalid_scopes() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     for bad in ["", "global", "team:sales", "dept:", "user:", "dept:sales\nadmin"] {
         let it = item("s", bad, "hr", None, "T", "B", "2026-01-01");
         assert_eq!(classify_error(&s.insert(&it).unwrap_err()).code, ErrorCode::InvalidScope, "scope `{bad}` should fail");
@@ -610,7 +610,7 @@ fn t31_rejects_invalid_scopes() {
 
 #[test]
 fn t32_rejects_empty_required_fields_with_validation_error() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     let e1 = s.insert(&item("   ", "company", "hr", None, "T", "B", "2026-01-01")).unwrap_err();
     assert_eq!(classify_error(&e1).code, ErrorCode::ValidationError);
     let e2 = s.insert(&item("x1", "company", "hr", None, "   ", "B", "2026-01-01")).unwrap_err();
@@ -621,7 +621,7 @@ fn t32_rejects_empty_required_fields_with_validation_error() {
 
 #[test]
 fn t33_fts5_special_characters_and_quotes_in_query_do_not_crash() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("s1", "company", "eng", None, "Deployment checklist", "Zero-downtime rollout steps", "2026-01-01")).unwrap();
     for q in [
         "\"deployment\"* OR NOT (rollout)",
@@ -635,7 +635,7 @@ fn t33_fts5_special_characters_and_quotes_in_query_do_not_crash() {
 
 #[test]
 fn t34_stopwords_only_query_returns_unanswerable_cleanly() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("s1", "company", "hr", None, "Leave", "24 days", "2026-01-01")).unwrap();
     let r = s.retrieve("what is the policy for our company?", CallerContext::default(), "2026-06-01", 5).unwrap();
     assert!(!r.answerable);
@@ -644,7 +644,7 @@ fn t34_stopwords_only_query_returns_unanswerable_cleanly() {
 
 #[test]
 fn t35_prompt_context_includes_provenance_and_data_only_framing() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     let mut it = item("pr1", "company", "legal", None, "NDA duration", "Standard NDA lasts 3 years", "2026-01-01");
     it.source_doc_id = Some("legal-hb-2026".into());
     it.source_loc = Some("sec:4.2".into());
@@ -663,7 +663,7 @@ fn t35_prompt_context_includes_provenance_and_data_only_framing() {
 
 #[test]
 fn t36_multi_word_alias_expansion() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.add_alias("sick day", "medical leave", "company").unwrap();
     s.insert(&item("m1", "company", "hr", None, "Medical leave", "12 paid medical leave days per year", "2026-01-01")).unwrap();
 
@@ -675,7 +675,7 @@ fn t36_multi_word_alias_expansion() {
 
 #[test]
 fn t37_alias_overwrite_is_idempotent() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.add_alias("pto", "vacation", "company").unwrap();
     s.add_alias("pto", "annual leave", "company").unwrap();
     assert_eq!(s.stats().unwrap().aliases, 1);
@@ -688,7 +688,7 @@ fn t37_alias_overwrite_is_idempotent() {
 
 #[test]
 fn t38_check_answerable_partial_missing_terms_threshold() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("t1", "company", "hr", None, "Travel flights", "Economy domestic flights reimbursed", "2026-01-01")).unwrap();
 
     // 1 of 3 terms missing ("helicopter") -> still answerable, reports missing_terms
@@ -711,7 +711,7 @@ fn t39_custom_semantic_reranker_trait_reorders_hits() {
         }
     }
 
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("r1", "company", "ops", None, "Widget alpha", "Widget alpha widget alpha", "2026-01-01")).unwrap();
     s.insert(&item("r2", "company", "ops", None, "Widget beta", "Secondary mention of widget", "2026-01-01")).unwrap();
 
@@ -724,7 +724,7 @@ fn t39_custom_semantic_reranker_trait_reorders_hits() {
 
 #[test]
 fn t40_list_filtering_pagination_and_include_retired() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("a1", "company", "hr", None, "A1", "Body", "2026-01-01")).unwrap();
     s.insert(&item("a2", "company", "hr", None, "A2", "Body", "2026-01-02")).unwrap();
     s.insert(&item("a3", "company", "ops", None, "A3", "Body", "2026-01-03")).unwrap();
@@ -749,11 +749,11 @@ fn t41_reopen_sqlite_file_persists_all_state_and_fts() {
     let td = TempDir::new("persist");
     let db = td.db("store.sqlite");
     {
-        let s = Stela::open(&db).unwrap();
+        let s = Ntkg::open(&db).unwrap();
         s.add_alias("wfh", "remote work", "company").unwrap();
         s.insert(&item("r1", "company", "hr", None, "Remote work", "Up to 2 days remote work per week", "2026-01-01")).unwrap();
     }
-    let s2 = Stela::open(&db).unwrap();
+    let s2 = Ntkg::open(&db).unwrap();
     let res = s2.retrieve("wfh", CallerContext::default(), "2026-06-01", 5).unwrap();
     assert!(res.answerable);
     assert_eq!(res.hits[0].item.id, "r1");
@@ -813,7 +813,7 @@ fn t42_v010_legacy_schema_auto_migrates_columns_and_external_fts5() {
     }
 
     // Opening with v0.2.0 must seamlessly migrate columns + rebuild external-content FTS5.
-    let s = Stela::open(&db).unwrap();
+    let s = Ntkg::open(&db).unwrap();
     let res = s.retrieve("legacy annual leave", CallerContext::default(), "2026-06-01", 5).unwrap();
     assert!(res.answerable);
     assert_eq!(res.hits[0].item.id, "old-1");
@@ -822,7 +822,7 @@ fn t42_v010_legacy_schema_auto_migrates_columns_and_external_fts5() {
 
 #[test]
 fn t43_jsonl_import_atomic_rollback_on_bad_line() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     let bad_jsonl = concat!(
         r#"{"kind":"item","id":"ok1","scope":"company","category":"hr","title":"T1","body":"B1","effective_from":"2026-01-01","updated_by":"imp"}"#, "\n",
         r#"{"kind":"item","id":"ok2","scope":"company","category":"hr","title":"T2","body":"B2","effective_from":"2026-01-01","updated_by":"imp"}"#, "\n",
@@ -835,7 +835,7 @@ fn t43_jsonl_import_atomic_rollback_on_bad_line() {
 
 #[test]
 fn t44_jsonl_import_auto_supersede_and_export_roundtrip() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     let data = concat!(
         r#"{"kind":"item","id":"k1","scope":"company","category":"hr","subject_key":"bonus","title":"Bonus 2025","body":"10 percent","effective_from":"2025-01-01","updated_by":"imp"}"#, "\n",
         r#"{"kind":"item","id":"k2","scope":"company","category":"hr","subject_key":"bonus","title":"Bonus 2026","body":"15 percent","effective_from":"2026-01-01","updated_by":"imp"}"#, "\n",
@@ -863,7 +863,7 @@ fn t45_cli_exit_codes_for_validation_conflict_and_not_found() {
     let db = td.db("exit.sqlite");
 
     // Exit 2: invalid date
-    let out2 = Command::new(stela_bin())
+    let out2 = Command::new(ntkg_bin())
         .args(["--db", db.to_str().unwrap(), "insert", "--id", "x", "--category", "hr", "--title", "T", "--body", "B", "--effective-from", "bad-date"])
         .output()
         .unwrap();
@@ -872,13 +872,13 @@ fn t45_cli_exit_codes_for_validation_conflict_and_not_found() {
     assert_eq!(err2["error"]["code"], "invalid_date");
 
     // Seed one item, then trigger Exit 3: conflict
-    let ok = Command::new(stela_bin())
+    let ok = Command::new(ntkg_bin())
         .args(["--db", db.to_str().unwrap(), "insert", "--id", "i1", "--category", "hr", "--subject-key", "sk", "--title", "T", "--body", "B", "--effective-from", "2026-01-01"])
         .output()
         .unwrap();
     assert!(ok.status.success());
 
-    let out3 = Command::new(stela_bin())
+    let out3 = Command::new(ntkg_bin())
         .args(["--db", db.to_str().unwrap(), "insert", "--id", "i2", "--category", "hr", "--subject-key", "sk", "--title", "T2", "--body", "B2", "--effective-from", "2026-02-01", "--conflict-policy", "reject"])
         .output()
         .unwrap();
@@ -887,7 +887,7 @@ fn t45_cli_exit_codes_for_validation_conflict_and_not_found() {
     assert_eq!(err3["error"]["code"], "conflict");
 
     // Exit 4: not found
-    let out4 = Command::new(stela_bin())
+    let out4 = Command::new(ntkg_bin())
         .args(["--db", db.to_str().unwrap(), "get", "--id", "does-not-exist"])
         .output()
         .unwrap();
@@ -905,7 +905,7 @@ fn t46_cli_full_lifecycle_insert_get_supersede_history_retire_diff_export_import
     let dbs = db.to_str().unwrap();
 
     let run = |args: &[&str]| -> Value {
-        let o = Command::new(stela_bin()).args(args).output().unwrap();
+        let o = Command::new(ntkg_bin()).args(args).output().unwrap();
         assert!(o.status.success(), "cmd {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice(&o.stdout).unwrap()
     };
@@ -933,7 +933,7 @@ fn t46_cli_full_lifecycle_insert_get_supersede_history_retire_diff_export_import
 }
 
 fn run_mcp_session(db: &Path, requests: &[&str]) -> Vec<Value> {
-    let mut child = Command::new(stela_bin())
+    let mut child = Command::new(ntkg_bin())
         .args(["--db", db.to_str().unwrap(), "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -969,7 +969,7 @@ fn t47_mcp_protocol_initialize_tools_list_all_13_tools_and_unknown_method() {
         ],
     );
     assert_eq!(resps.len(), 3);
-    assert_eq!(resps[0]["result"]["serverInfo"]["name"], "stela");
+    assert_eq!(resps[0]["result"]["serverInfo"]["name"], "ntkg");
     assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 14);
     assert_eq!(resps[2]["error"]["code"], -32601);
 }
@@ -981,10 +981,10 @@ fn t48_mcp_structured_error_payload_on_invalid_date_conflict_and_unknown_tool() 
     let resps = run_mcp_session(
         &db,
         &[
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stela_insert","arguments":{"id":"a","scope":"company","category":"hr","subject_key":"k","title":"T","body":"B","effective_from":"2026-01-01","updated_by":"m"}}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stela_insert","arguments":{"id":"b","scope":"company","category":"hr","subject_key":"k","title":"T","body":"B","effective_from":"2026-02-01","updated_by":"m","conflict_policy":"reject"}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stela_retrieve","arguments":{"query":"T","as_of":"not-a-date"}}}"#,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stela_bogus","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ntkg_insert","arguments":{"id":"a","scope":"company","category":"hr","subject_key":"k","title":"T","body":"B","effective_from":"2026-01-01","updated_by":"m"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ntkg_insert","arguments":{"id":"b","scope":"company","category":"hr","subject_key":"k","title":"T","body":"B","effective_from":"2026-02-01","updated_by":"m","conflict_policy":"reject"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ntkg_retrieve","arguments":{"query":"T","as_of":"not-a-date"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ntkg_bogus","arguments":{}}}"#,
         ],
     );
     assert_eq!(resps.len(), 4);
@@ -1006,7 +1006,7 @@ fn t49_mcp_malformed_json_returns_parse_error_and_keeps_serving() {
         &db,
         &[
             "{not valid json",
-            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"stela_stats","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"ntkg_stats","arguments":{}}}"#,
         ],
     );
     assert_eq!(resps.len(), 2);
@@ -1023,7 +1023,7 @@ fn t50_mcp_ignores_notifications_initialized_without_response() {
         &db,
         &[
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"stela_stats","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"ntkg_stats","arguments":{}}}"#,
         ],
     );
     assert_eq!(resps.len(), 1);
@@ -1036,7 +1036,7 @@ fn t50_mcp_ignores_notifications_initialized_without_response() {
 
 #[test]
 fn t51_source_registration_sha256_and_verbatim_quote_verification_passes() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     let src = s
         .add_source(
             "handbook-2026",
@@ -1056,7 +1056,7 @@ fn t51_source_registration_sha256_and_verbatim_quote_verification_passes() {
 
 #[test]
 fn t52_source_quote_mismatch_fails_closed_with_quote_mismatch_code() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.add_source("handbook-2026", "Full-time employees receive 24 days of annual leave.", "2026-01-01")
         .unwrap();
 
@@ -1072,7 +1072,7 @@ fn t52_source_quote_mismatch_fails_closed_with_quote_mismatch_code() {
 
 #[test]
 fn t53_unregistered_source_doc_id_allows_lightweight_quote() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     let mut it = item("f1", "company", "hr", None, "Leave", "24 days", "2026-01-01");
     it.source_doc_id = Some("external-pdf-not-registered".into());
     it.source_quote = Some("Some quote from external PDF".into());
@@ -1082,7 +1082,7 @@ fn t53_unregistered_source_doc_id_allows_lightweight_quote() {
 
 #[test]
 fn t54_edge_provenance_qualifiers_and_quote_verification() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.add_source("pricing-doc", "Enterprise discounts above 20% require CFO approval.", "2026-01-01")
         .unwrap();
     s.insert(&item("p1", "company", "products", None, "Enterprise", "Pricing", "2026-01-01")).unwrap();
@@ -1121,7 +1121,7 @@ fn t54_edge_provenance_qualifiers_and_quote_verification() {
 
 #[test]
 fn t55_punctuation_and_non_latin_alias_matching() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.add_alias("c++", "cpp systems", "company").unwrap();
     s.add_alias("r&d", "research development", "company").unwrap();
     s.add_alias("p/e", "price earnings", "company").unwrap();
@@ -1157,7 +1157,7 @@ fn t55_punctuation_and_non_latin_alias_matching() {
 
 #[test]
 fn t56_optimistic_concurrency_cas_expected_active_id_prevents_lost_update() {
-    let mut s = Stela::open_in_memory().unwrap();
+    let mut s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("v1", "company", "hr", Some("leave"), "Leave v1", "18 days", "2025-01-01")).unwrap();
 
     // Agent A supersedes v1 -> v2 with expected_active_id = "v1" (succeeds)
@@ -1186,7 +1186,7 @@ fn t56_optimistic_concurrency_cas_expected_active_id_prevents_lost_update() {
 
 #[test]
 fn t57_category_filter_on_retrieve_and_check_answerable() {
-    let s = Stela::open_in_memory().unwrap();
+    let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("hr1", "company", "hr", None, "Travel policy", "Economy flights reimbursed", "2026-01-01")).unwrap();
     s.insert(&item("fin1", "company", "finance", None, "Travel budget", "Charge flights to cost center 402", "2026-01-01")).unwrap();
 
@@ -1235,7 +1235,7 @@ fn t58_v020_edge_table_auto_migrates_provenance_columns() {
         )
         .unwrap();
     }
-    let s = Stela::open(&db).unwrap();
+    let s = Ntkg::open(&db).unwrap();
     let d = s.get("a").unwrap();
     assert_eq!(d.outgoing_edges.len(), 1);
     assert_eq!(d.outgoing_edges[0].qualifiers, None);
@@ -1243,7 +1243,7 @@ fn t58_v020_edge_table_auto_migrates_provenance_columns() {
 
 #[test]
 fn t59_cli_eval_reports_perfect_hit1_mrr_and_zero_false_answerable() {
-    let out = Command::new(stela_bin()).args(["eval"]).output().unwrap();
+    let out = Command::new(ntkg_bin()).args(["eval"]).output().unwrap();
     assert!(out.status.success(), "eval failed: {}", String::from_utf8_lossy(&out.stderr));
     let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(rep["passed"], true);
@@ -1253,16 +1253,16 @@ fn t59_cli_eval_reports_perfect_hit1_mrr_and_zero_false_answerable() {
 }
 
 #[test]
-fn t60_mcp_stela_source_edge_qualifiers_cas_and_category_end_to_end() {
+fn t60_mcp_ntkg_source_edge_qualifiers_cas_and_category_end_to_end() {
     let td = TempDir::new("mcp-v030");
     let db = td.db("v030.sqlite");
     let resps = run_mcp_session(
         &db,
         &[
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stela_source","arguments":{"doc_id":"doc1","content":"Staff get 24 days leave.","recorded_at":"2026-01-01"}}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stela_insert","arguments":{"id":"f1","scope":"company","category":"hr","subject_key":"lv","title":"Leave","body":"24 days","source_doc_id":"doc1","source_quote":"24 days leave","effective_from":"2026-01-01","updated_by":"m"}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stela_insert","arguments":{"id":"f2","scope":"company","category":"hr","subject_key":"lv","title":"Leave 2","body":"25 days","effective_from":"2026-02-01","updated_by":"m","conflict_policy":"auto_supersede","expected_active_id":"wrong-id"}}}"#,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stela_retrieve","arguments":{"query":"leave","category":"finance","as_of":"2026-06-01"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ntkg_source","arguments":{"doc_id":"doc1","content":"Staff get 24 days leave.","recorded_at":"2026-01-01"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ntkg_insert","arguments":{"id":"f1","scope":"company","category":"hr","subject_key":"lv","title":"Leave","body":"24 days","source_doc_id":"doc1","source_quote":"24 days leave","effective_from":"2026-01-01","updated_by":"m"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ntkg_insert","arguments":{"id":"f2","scope":"company","category":"hr","subject_key":"lv","title":"Leave 2","body":"25 days","effective_from":"2026-02-01","updated_by":"m","conflict_policy":"auto_supersede","expected_active_id":"wrong-id"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ntkg_retrieve","arguments":{"query":"leave","category":"finance","as_of":"2026-06-01"}}}"#,
         ],
     );
     assert_eq!(resps.len(), 4);
