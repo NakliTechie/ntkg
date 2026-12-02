@@ -182,6 +182,9 @@ mod tests {
             source_loc: None,
             effective_from: "2026-01-01".into(),
             recorded_at: None,
+            retired_at: None,
+            retired_recorded_at: None,
+            replaced_by: None,
             updated_by: "test".into(),
         })
         .unwrap();
@@ -197,6 +200,9 @@ mod tests {
             source_loc: None,
             effective_from: "2026-01-01".into(),
             recorded_at: None,
+            retired_at: None,
+            retired_recorded_at: None,
+            replaced_by: None,
             updated_by: "test".into(),
         })
         .unwrap();

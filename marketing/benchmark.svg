@@ -1,24 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="360" viewBox="0 0 960 360">
   <rect width="960" height="360" rx="12" fill="#0b0f17"/>
-  <text x="28" y="36" fill="#f8fafc" font-family="SF Pro Display, -apple-system, Helvetica Neue, sans-serif" font-size="20" font-weight="600">Scoped bi-temporal query p50 latency (ms, lower is better)</text>
-  <text x="28" y="56" fill="#94a3b8" font-family="SF Mono, Menlo, monospace" font-size="12">Apple Silicon release build · 200 queries · 2-hop recursive CTE + ACL + check_answerable</text>
-  <text x="326" y="98" text-anchor="end" fill="#94a3b8" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="400">100K facts — pre-opt (standalone FTS5)</text>
+  <text x="28" y="36" fill="#f8fafc" font-family="SF Pro Display, -apple-system, Helvetica Neue, sans-serif" font-size="20" font-weight="600">Scoped bi-temporal query latency: p50 and p95 (ms, lower is better)</text>
+  <text x="28" y="56" fill="#94a3b8" font-family="SF Mono, Menlo, monospace" font-size="12">Apple Silicon release · 16 topics · 10% retired · 500 2-hop chains · aliases · category filter</text>
+  <text x="326" y="98" text-anchor="end" fill="#94a3b8" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="400">100K facts — pre-opt p50 (standalone FTS5)</text>
   <rect x="340" y="84" width="500.0" height="20" rx="4" fill="#475569"/>
   <text x="850.0" y="99" fill="#cbd5e1" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="400">149.11 ms</text>
-  <text x="326" y="138" text-anchor="end" fill="#94a3b8" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="400">100K facts — v0.1.0 baseline</text>
-  <rect x="340" y="124" width="105.0" height="20" rx="4" fill="#64748b"/>
-  <text x="455.0" y="139" fill="#cbd5e1" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="400">31.32 ms</text>
-  <text x="326" y="178" text-anchor="end" fill="#f8fafc" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="600">100K facts — v0.3.0 (external FTS5 + top-K)</text>
-  <rect x="340" y="164" width="26.1" height="20" rx="4" fill="#38bdf8"/>
-  <text x="376.1" y="179" fill="#38bdf8" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="600">7.78 ms</text>
-  <text x="326" y="218" text-anchor="end" fill="#94a3b8" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="400">10K facts — pre-opt (standalone FTS5)</text>
+  <text x="326" y="138" text-anchor="end" fill="#f8fafc" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="600">100K facts — v0.4.0 p95 (selective / tail)</text>
+  <rect x="340" y="124" width="55.3" height="20" rx="4" fill="#60a5fa"/>
+  <text x="405.3" y="139" fill="#60a5fa" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="600">16.50 ms</text>
+  <text x="326" y="178" text-anchor="end" fill="#f8fafc" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="600">100K facts — v0.4.0 p50 (median)</text>
+  <rect x="340" y="164" width="12.3" height="20" rx="4" fill="#38bdf8"/>
+  <text x="362.3" y="179" fill="#38bdf8" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="600">3.67 ms</text>
+  <text x="326" y="218" text-anchor="end" fill="#94a3b8" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="400">10K facts — pre-opt p50 (standalone FTS5)</text>
   <rect x="340" y="204" width="44.8" height="20" rx="4" fill="#475569"/>
   <text x="394.8" y="219" fill="#cbd5e1" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="400">13.37 ms</text>
-  <text x="326" y="258" text-anchor="end" fill="#94a3b8" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="400">10K facts — v0.1.0 baseline</text>
-  <rect x="340" y="244" width="9.6" height="20" rx="4" fill="#64748b"/>
-  <text x="359.6" y="259" fill="#cbd5e1" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="400">2.86 ms</text>
-  <text x="326" y="298" text-anchor="end" fill="#f8fafc" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="600">10K facts — v0.3.0 (external FTS5 + top-K)</text>
+  <text x="326" y="258" text-anchor="end" fill="#f8fafc" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="600">10K facts — v0.4.0 p95 (selective / tail)</text>
+  <rect x="340" y="244" width="5.4" height="20" rx="4" fill="#6ee7b7"/>
+  <text x="355.4" y="259" fill="#6ee7b7" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="600">1.62 ms</text>
+  <text x="326" y="298" text-anchor="end" fill="#f8fafc" font-family="SF Pro Display, -apple-system, sans-serif" font-size="14" font-weight="600">10K facts — v0.4.0 p50 (median)</text>
   <rect x="340" y="284" width="4.0" height="20" rx="4" fill="#34d399"/>
-  <text x="354.0" y="299" fill="#34d399" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="600">0.81 ms</text>
-  <text x="28" y="342" fill="#64748b" font-family="SF Mono, Menlo, monospace" font-size="11">DB size at 100K facts: 37.75 MB · Ingest: 211,640 facts/s · Source: marketing/bench-results.json</text>
+  <text x="354.0" y="299" fill="#34d399" font-family="SF Mono, Menlo, monospace" font-size="13" font-weight="600">0.44 ms</text>
+  <text x="28" y="342" fill="#64748b" font-family="SF Mono, Menlo, monospace" font-size="11">100K post-checkpoint DB: 37.91 MB · Ingest: 199,698 facts/s · p99: 17.03 ms · marketing/bench-results.json</text>
 </svg>

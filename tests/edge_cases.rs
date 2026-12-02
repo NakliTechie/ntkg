@@ -62,6 +62,9 @@ fn item(
         source_loc: None,
         effective_from: effective_from.into(),
         recorded_at: None,
+        retired_at: None,
+        retired_recorded_at: None,
+        replaced_by: None,
         updated_by: "edge-tester".into(),
     }
 }
@@ -73,6 +76,8 @@ fn edge(from: &str, rel: &str, to: &str, eff: &str, retired: Option<&str>) -> Me
         to_id: to.into(),
         effective_from: eff.into(),
         retired_at: retired.map(str::to_string),
+        recorded_at: None,
+        retired_recorded_at: None,
         source_doc_id: None,
         source_quote: None,
         qualifiers: None,
@@ -373,6 +378,8 @@ fn e25_edge_idempotent_upsert_updates_retired_at_and_preserves_provenance() {
         to_id: "b".into(),
         effective_from: "2026-01-01".into(),
         retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
         source_doc_id: Some("doc1".into()),
         source_quote: Some("A links to B".into()),
         qualifiers: Some(json!({"weight": 1})),
@@ -431,6 +438,8 @@ fn e29_edge_qualifiers_with_control_token_rejected() {
         to_id: "b".into(),
         effective_from: "2026-01-01".into(),
         retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
         source_doc_id: None,
         source_quote: None,
         qualifiers: Some(json!({"note": "inject <think>now</think>"})),
@@ -447,11 +456,13 @@ fn e30_get_returns_both_incoming_and_outgoing_edges_with_qualifiers() {
     s.add_edge(&MemoryEdge {
         from_id: "a".into(), rel_type: "IN".into(), to_id: "b".into(),
         effective_from: "2026-01-01".into(), retired_at: None,
+        recorded_at: None, retired_recorded_at: None,
         source_doc_id: None, source_quote: None, qualifiers: Some(json!({"dir": "in"})),
     }).unwrap();
     s.add_edge(&MemoryEdge {
         from_id: "b".into(), rel_type: "OUT".into(), to_id: "c".into(),
         effective_from: "2026-01-01".into(), retired_at: None,
+        recorded_at: None, retired_recorded_at: None,
         source_doc_id: None, source_quote: None, qualifiers: Some(json!({"dir": "out"})),
     }).unwrap();
 
@@ -554,7 +565,8 @@ fn e38_retire_nonexistent_id_returns_not_found_and_remedy() {
 fn e39_source_update_replaces_content_and_updates_sha256() {
     let s = Ntkg::open_in_memory().unwrap();
     let s1 = s.add_source("d1", "Version one text", "2026-01-01").unwrap();
-    let s2 = s.add_source("d1", "Version two text", "2026-02-01").unwrap();
+    // Explicit replace=true updates sha256
+    let s2 = s.add_source_with_replace("d1", "Version two text", "2026-02-01", true).unwrap();
     assert_ne!(s1.sha256, s2.sha256);
     assert_eq!(s.stats().unwrap().sources, 1);
 }
@@ -858,6 +870,8 @@ fn e66_jsonl_roundtrip_preserves_edge_provenance_and_qualifiers() {
         to_id: "b".into(),
         effective_from: "2026-01-01".into(),
         retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
         source_doc_id: Some("arch-doc".into()),
         source_quote: Some("A depends on B".into()),
         qualifiers: Some(json!({"critical": true})),
@@ -1056,4 +1070,241 @@ fn e75_mcp_missing_required_arguments_returns_validation_error_with_remedy() {
     let payload: Value = serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(payload["error"]["code"], "validation_error");
     assert!(!payload["error"]["remedy"].as_str().unwrap().is_empty());
+}
+
+// ============================================================================
+// 10. v0.4.0 Skeptic-audit regression tests (e76 - e87)
+// ============================================================================
+
+#[test]
+fn e76_vacuum_preserves_external_fts5_mapping_and_retrieval() {
+    let td = TempDir::new("vacuum-fts");
+    let db = td.db("vac.sqlite");
+    let s = Ntkg::open(&db).unwrap();
+    for i in 0..20 {
+        s.insert(&item(
+            &format!("item-{i:02}"),
+            "company",
+            "ops",
+            None,
+            &format!("Sentinel {i}"),
+            &format!("Unique keyword token_{i} for vacuum test"),
+            "2026-01-01",
+        ))
+        .unwrap();
+    }
+    s.vacuum().unwrap();
+    let r = s.retrieve("token_17", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(r.answerable);
+    assert_eq!(r.hits[0].item.id, "item-17");
+}
+
+#[test]
+fn e77_bitemporal_edge_hidden_before_edge_recorded_at() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("a", "company", "eng", None, "Nova", "Nova root", "2026-01-01")).unwrap();
+    s.insert(&item("b", "company", "eng", None, "Orbit", "Orbit satellite", "2026-01-01")).unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "a".into(),
+        rel_type: "ORBITS".into(),
+        to_id: "b".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-04-10".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+
+    // Known as of Apr 05 (before edge recorded_at Apr 10): edge must NOT leak
+    let before = s.retrieve_bitemporal("nova", CallerContext::default(), "2026-05-01", Some("2026-04-05"), 1, 5, None).unwrap();
+    assert!(before.related.is_empty());
+
+    // Known as of Apr 15: edge is visible
+    let after = s.retrieve_bitemporal("nova", CallerContext::default(), "2026-05-01", Some("2026-04-15"), 1, 5, None).unwrap();
+    assert_eq!(after.related.len(), 1);
+    assert_eq!(after.related[0].item.id, "b");
+}
+
+#[test]
+fn e78_lossless_jsonl_roundtrip_preserves_retired_facts_and_sources() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.add_source("hb", "Staff get 18 days leave.", "2025-01-01").unwrap();
+    let mut v1 = item("v1", "company", "hr", Some("lv"), "Leave 2025", "18 days", "2025-01-01");
+    v1.source_doc_id = Some("hb".into());
+    v1.source_quote = Some("18 days leave".into());
+    s.insert(&v1).unwrap();
+    s.supersede("v1", &item("v2", "company", "hr", Some("lv"), "Leave 2026", "24 days", "2026-04-01")).unwrap();
+
+    let mut buf = Vec::new();
+    s.export_jsonl(&mut buf).unwrap();
+
+    let mut s2 = Ntkg::open_in_memory().unwrap();
+    let rep = s2.import_jsonl(&buf[..], ConflictPolicy::Reject).unwrap();
+    assert_eq!(rep.sources_imported, 1);
+    assert_eq!(rep.items_imported, 2);
+
+    // v1 MUST remain retired (not resurrected as active!)
+    let v1_after = s2.get("v1").unwrap().item;
+    assert_eq!(v1_after.retired_at.as_deref(), Some("2026-04-01"));
+    assert_eq!(v1_after.replaced_by.as_deref(), Some("v2"));
+    assert_eq!(s2.stats().unwrap().active_items, 1);
+    assert_eq!(s2.stats().unwrap().retired_items, 1);
+    assert_eq!(s2.stats().unwrap().sources, 1);
+}
+
+#[test]
+fn e79_calendar_date_validation_rejects_feb_29_non_leap_and_apr_31() {
+    let s = Ntkg::open_in_memory().unwrap();
+    for bad in ["2026-02-29", "2026-02-31", "2026-04-31", "2026-06-31", "2026-11-31"] {
+        let err = s.insert(&item("d", "company", "hr", None, "T", "B", bad)).unwrap_err();
+        assert_eq!(classify_error(&err).code, ErrorCode::InvalidDate, "expected InvalidDate for {bad}");
+    }
+    // 2024 is a leap year -> valid
+    s.insert(&item("ok", "company", "hr", None, "T", "B", "2024-02-29")).unwrap();
+}
+
+#[test]
+fn e80_comma_in_item_id_rejected_to_protect_cycle_detection() {
+    let s = Ntkg::open_in_memory().unwrap();
+    let err = s.insert(&item("a,b", "company", "eng", None, "T", "B", "2026-01-01")).unwrap_err();
+    assert_eq!(classify_error(&err).code, ErrorCode::ValidationError);
+}
+
+#[test]
+fn e81_mcp_rejects_invalid_conflict_policy_instead_of_silent_warn() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let err = s
+        .dispatch_tool(
+            "ntkg_insert",
+            &json!({
+                "id": "x1", "scope": "company", "category": "hr",
+                "title": "T", "body": "B", "effective_from": "2026-01-01",
+                "updated_by": "m", "conflict_policy": "auto-supersede"
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(classify_error(&err).code, ErrorCode::ValidationError);
+}
+
+#[test]
+fn e82_alias_plus_unmatched_terms_does_not_bypass_answerability() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.add_alias("pto", "annual leave", "company").unwrap();
+    s.insert(&item("l1", "company", "hr", None, "Annual leave", "24 days annual leave", "2026-01-01")).unwrap();
+
+    // Pure alias query stays answerable
+    assert!(s.check_answerable("How many PTO days?", CallerContext::default(), "2026-06-01", None).unwrap().answerable);
+
+    // Alias + 3 unmatched terms must NOT bypass answerability
+    let bad = s.check_answerable("PTO bitcoin yacht spaceship", CallerContext::default(), "2026-06-01", None).unwrap();
+    assert!(!bad.answerable);
+    assert_eq!(bad.missing_terms.len(), 3);
+}
+
+#[test]
+fn e83_history_by_item_id_respects_scope_filter() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("it-1", "dept:it", "ops", Some("sec"), "IT rule", "Body", "2026-01-01")).unwrap();
+
+    let wrong_scope = s.history("it-1", Some("dept:sales"), 10).unwrap();
+    assert!(wrong_scope.versions.is_empty());
+
+    let right_scope = s.history("it-1", Some("dept:it"), 10).unwrap();
+    assert_eq!(right_scope.versions.len(), 1);
+}
+
+#[test]
+fn e84_source_silent_overwrite_rejected_unless_replace_true() {
+    let s = Ntkg::open_in_memory().unwrap();
+    let s1 = s.add_source("doc1", "Original text", "2026-01-01").unwrap();
+    // Idempotent with identical content
+    let s1_again = s.add_source("doc1", "Original text", "2026-01-01").unwrap();
+    assert_eq!(s1.sha256, s1_again.sha256);
+
+    // Different content without replace=true fails closed with Conflict
+    let err = s.add_source("doc1", "Mutated text", "2026-02-01").unwrap_err();
+    assert_eq!(classify_error(&err).code, ErrorCode::Conflict);
+}
+
+#[test]
+fn e85_mcp_ignores_all_notifications_and_responds_to_ping() {
+    let td = TempDir::new("mcp-notif-ping");
+    let db = td.db("np.sqlite");
+    let resps = run_mcp(
+        &db,
+        &[
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":99}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{}}"#,
+        ],
+    );
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0]["id"], 7);
+    assert_eq!(resps[0]["result"], json!({}));
+}
+
+#[test]
+fn e86_mcp_lock_team_overrides_caller_team_argument() {
+    let td = TempDir::new("mcp-lock");
+    let db = td.db("lock.sqlite");
+    {
+        let s = Ntkg::open(&db).unwrap();
+        s.insert(&item("it1", "dept:it", "ops", None, "Firewall", "Secret IT firewall key", "2026-01-01")).unwrap();
+    }
+    let mut child = Command::new(ntkg_bin())
+        .args(["--db", db.to_str().unwrap(), "mcp", "--lock-team", "sales"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        // Caller tries to spoof team="it", but --lock-team sales overrides it
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"ntkg_retrieve","arguments":{{"query":"firewall key","team":"it","as_of":"2026-06-01"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let resp: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().trim()).unwrap();
+    let body: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["answerable"], false);
+}
+
+#[test]
+fn e87_concurrent_cas_writers_serialize_cleanly_with_busy_timeout() {
+    let td = TempDir::new("cas-conc");
+    let db = td.db("cas.sqlite");
+    {
+        let s = Ntkg::open(&db).unwrap();
+        s.insert(&item("v1", "company", "hr", Some("cap"), "Cap v1", "100", "2026-01-01")).unwrap();
+    }
+
+    let db1 = db.clone();
+    let db2 = db.clone();
+    let t1 = std::thread::spawn(move || {
+        let mut s = Ntkg::open(&db1).unwrap();
+        s.insert_checked_cas(&item("v2a", "company", "hr", Some("cap"), "Cap v2a", "200", "2026-02-01"), ConflictPolicy::AutoSupersede, Some("v1"))
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut s = Ntkg::open(&db2).unwrap();
+        s.insert_checked_cas(&item("v2b", "company", "hr", Some("cap"), "Cap v2b", "300", "2026-02-01"), ConflictPolicy::AutoSupersede, Some("v1"))
+    });
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    // Exactly one writer wins CAS and the other gets ErrorCode::Conflict (never SQLITE_BUSY!)
+    let (ok_count, conflict_count) = [&r1, &r2].iter().fold((0, 0), |(o, c), r| match r {
+        Ok(_) => (o + 1, c),
+        Err(e) if classify_error(e).code == ErrorCode::Conflict => (o, c + 1),
+        Err(e) => panic!("unexpected error (not Conflict): {e}"),
+    });
+    assert_eq!(ok_count, 1);
+    assert_eq!(conflict_count, 1);
 }

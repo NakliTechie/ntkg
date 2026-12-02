@@ -140,7 +140,8 @@ pub fn manifest() -> Value {
                     "properties": {
                         "doc_id": { "type": "string" },
                         "content": { "type": "string" },
-                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" }
+                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "replace": { "type": "boolean", "description": "Allow replacing an existing registered source with different content" }
                     }
                 }
             },
@@ -171,6 +172,8 @@ pub fn manifest() -> Value {
                         "to_id": { "type": "string" },
                         "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
                         "retired_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "retired_recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
                         "source_doc_id": { "type": "string" },
                         "source_quote": { "type": "string" },
                         "qualifiers": { "type": "object" }

@@ -1,28 +1,28 @@
 {
-  "machine": "Apple Silicon (release build, 200 scoped bi-temporal queries with 2-hop recursive CTE + check_answerable)",
+  "machine": "Apple Silicon (release build, 200 queries across 16 topics, 10% retired facts, 500 2-hop chains, scoped aliases, category filter, and unanswerable queries; DB size measured after PRAGMA wal_checkpoint(TRUNCATE))",
   "reproduce": "ntkg bench --facts 10000 --queries 200 && ntkg bench --facts 100000 --queries 200",
   "runs": [
     {
       "scale_facts": 10000,
       "v0_1_p50_ms": 2.86,
       "pre_opt_p50_ms": 13.37,
-      "v0_3_p50_ms": 0.81,
-      "v0_3_p95_ms": 4.38,
-      "v0_3_p99_ms": 4.47,
-      "ingest_ms": 38.5,
-      "ingest_facts_per_sec": 259450,
-      "db_size_mb": 3.65
+      "v0_4_p50_ms": 0.44,
+      "v0_4_p95_ms": 1.62,
+      "v0_4_p99_ms": 1.76,
+      "ingest_ms": 52.2,
+      "ingest_facts_per_sec": 191449,
+      "db_size_mb": 3.91
     },
     {
       "scale_facts": 100000,
       "v0_1_p50_ms": 31.32,
       "pre_opt_p50_ms": 149.11,
-      "v0_3_p50_ms": 7.78,
-      "v0_3_p95_ms": 45.67,
-      "v0_3_p99_ms": 46.56,
-      "ingest_ms": 472.5,
-      "ingest_facts_per_sec": 211640,
-      "db_size_mb": 37.75
+      "v0_4_p50_ms": 3.67,
+      "v0_4_p95_ms": 16.50,
+      "v0_4_p99_ms": 17.03,
+      "ingest_ms": 500.8,
+      "ingest_facts_per_sec": 199698,
+      "db_size_mb": 37.91
     }
   ]
 }

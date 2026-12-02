@@ -43,6 +43,12 @@ pub struct NewMemoryItem {
     pub effective_from: String,
     #[serde(default)]
     pub recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by: Option<String>,
     pub updated_by: String,
 }
 
@@ -70,6 +76,10 @@ pub struct MemoryEdge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_doc_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_quote: Option<String>,
@@ -82,6 +92,13 @@ pub struct SourceDoc {
     pub doc_id: String,
     pub sha256: String,
     pub byte_len: usize,
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceRecord {
+    pub doc_id: String,
+    pub content: String,
     pub recorded_at: String,
 }
 
@@ -194,10 +211,11 @@ pub struct RetireOutcome {
     pub retired_recorded_at: String,
 }
 
-/// Typed JSONL record for bulk import and export.
+/// Typed JSONL record for lossless bulk import and export.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JsonlRecord {
+    Source(SourceRecord),
     Item(NewMemoryItem),
     Alias(MemoryAlias),
     Edge(MemoryEdge),
@@ -205,6 +223,7 @@ pub enum JsonlRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImportReport {
+    pub sources_imported: usize,
     pub items_imported: usize,
     pub aliases_imported: usize,
     pub edges_imported: usize,

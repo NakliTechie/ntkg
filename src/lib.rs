@@ -1,12 +1,12 @@
-//! `ntkg` — single-file bi-temporal knowledge graph, ontology, and MCP core over SQLite + FTS5.
+//! `ntkg` — single-file bi-temporal knowledge graph and MCP core over SQLite + FTS5.
 //!
 //! Zero external servers, zero vector database required, removable AI by default:
-//! - Full bi-temporal history (`effective_from`/`retired_at` valid time + `recorded_at`/`retired_recorded_at` transaction time).
+//! - Full bi-temporal history on facts and edges (`effective_from`/`retired_at` valid time + `recorded_at`/`retired_recorded_at` transaction time).
 //! - Deterministic contradiction detection via `(scope, category, subject_key)` (`Reject`, `Warn`, `AutoSupersede`) + review queue.
-//! - Multi-tenant scope ACLs (`company`, `dept:<team>`, `user:<id>`) enforced at every recursive hop.
+//! - Hop-level scope filtering (`company`, `dept:<team>`, `user:<id>`) enforced across FTS5, aliases, and recursive hops.
 //! - Cycle-safe 1..=3 hop SQLite `WITH RECURSIVE` graph traversal.
-//! - Value-level provenance (`source_doc_id`, `source_quote`, `source_loc`).
-//! - Alias/synonym grounding + LLM-free `check_answerable` with `missing_terms`.
+//! - Value-level provenance (`source_doc_id`, `source_quote`, `source_loc`) + SHA-256 verbatim quote verification.
+//! - Scoped alias expansion (including punctuation & non-Latin) + LLM-free `check_answerable` with `missing_terms`.
 //! - Chat-template control-token sanitization on every write.
 //! - Optional pluggable `SemanticReranker` trait for Tier-3 embedding fallback without ML dependencies.
 
@@ -22,7 +22,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 pub use error::{classify_error, ErrorCode, NtkgError};
@@ -31,7 +31,7 @@ pub use types::{
     AnswerableReport, CallerContext, ConflictGroup, ConflictPolicy, ConflictQueueReport,
     DiffReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, JsonlRecord, ListResult,
     MemoryAlias, MemoryEdge, MemoryItem, NewMemoryItem, RelatedHit, RetireOutcome, RetrievalHit,
-    RetrievalResult, SemanticReranker, SourceDoc, StoreStats,
+    RetrievalResult, SemanticReranker, SourceDoc, SourceRecord, StoreStats,
 };
 
 const CONTROL: &[&str] = &[
@@ -103,6 +103,34 @@ fn sanitize_opt(text: &Option<String>, field: &str) -> Result<Option<String>> {
     }
 }
 
+fn sanitize_id(text: &str, field: &str) -> Result<String> {
+    let s = sanitize(text, field)?;
+    if s.contains(',') {
+        return Err(NtkgError::new(
+            ErrorCode::ValidationError,
+            format!("{field} cannot contain commas (\",\")"),
+            format!("Remove commas from `{field}` (use hyphens or underscores instead)."),
+        )
+        .into());
+    }
+    Ok(s)
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub fn validate_date(date: &str, field: &str) -> Result<String> {
     let d = date.trim();
     let bytes = d.as_bytes();
@@ -113,16 +141,18 @@ pub fn validate_date(date: &str, field: &str) -> Result<String> {
         && bytes[5..7].iter().all(|b| b.is_ascii_digit())
         && bytes[8..10].iter().all(|b| b.is_ascii_digit());
     if valid_shape {
+        let year: u32 = d[0..4].parse().unwrap_or(0);
         let month: u32 = d[5..7].parse().unwrap_or(0);
         let day: u32 = d[8..10].parse().unwrap_or(0);
-        if (1..=12).contains(&month) && (1..=31).contains(&day) {
+        let max_day = days_in_month(year, month);
+        if max_day > 0 && (1..=max_day).contains(&day) {
             return Ok(d.to_string());
         }
     }
     Err(NtkgError::new(
         ErrorCode::InvalidDate,
-        format!("{field} must be YYYY-MM-DD, got \"{date}\""),
-        format!("Pass `{field}` as an ISO date like `2026-04-01`."),
+        format!("{field} must be a valid calendar date YYYY-MM-DD, got \"{date}\""),
+        format!("Pass `{field}` as a valid ISO calendar date like `2026-04-01`."),
     )
     .into())
 }
@@ -189,11 +219,14 @@ struct CleanItem {
     source_loc: Option<String>,
     effective_from: String,
     recorded_at: String,
+    retired_at: Option<String>,
+    retired_recorded_at: Option<String>,
+    replaced_by: Option<String>,
     updated_by: String,
 }
 
 fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
-    let id = sanitize(&item.id, "id")?;
+    let id = sanitize_id(&item.id, "id")?;
     let scope = normalize_scope(&item.scope)?;
     let category = sanitize(&item.category, "category")?.to_lowercase();
     let subject_key = normalize_opt_key(&item.subject_key)?;
@@ -206,6 +239,18 @@ fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
     let recorded_at = match item.recorded_at.as_deref() {
         Some(r) => validate_date(r, "recorded_at")?,
         None => effective_from.clone(),
+    };
+    let retired_at = match item.retired_at.as_deref() {
+        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
+        _ => None,
+    };
+    let retired_recorded_at = match item.retired_recorded_at.as_deref() {
+        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_recorded_at")?),
+        _ => retired_at.clone(),
+    };
+    let replaced_by = match item.replaced_by.as_deref() {
+        Some(r) if !r.trim().is_empty() => Some(sanitize_id(r, "replaced_by")?),
+        _ => None,
     };
     let updated_by = sanitize(&item.updated_by, "updated_by")?;
     Ok(CleanItem {
@@ -220,6 +265,9 @@ fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
         source_loc,
         effective_from,
         recorded_at,
+        retired_at,
+        retired_recorded_at,
+        replaced_by,
         updated_by,
     })
 }
@@ -230,6 +278,7 @@ impl Ntkg {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA wal_autocheckpoint = 1000;
              PRAGMA cache_size = -64000;
              PRAGMA temp_store = MEMORY;
@@ -243,7 +292,8 @@ impl Ntkg {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "PRAGMA cache_size = -32000;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -32000;
              PRAGMA temp_store = MEMORY;",
         )?;
         let store = Self { conn };
@@ -251,12 +301,27 @@ impl Ntkg {
         Ok(store)
     }
 
+    /// Flush and truncate the WAL file into the main SQLite database (useful before measuring DB size or copying).
+    pub fn checkpoint_truncate(&self) -> Result<()> {
+        self.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Run SQLite `VACUUM` to compact the database file. Safe with external-content FTS5 because
+    /// `memory_items.seq` is an explicit `INTEGER PRIMARY KEY` that SQLite preserves across `VACUUM`.
+    pub fn vacuum(&self) -> Result<()> {
+        self.conn.execute_batch("VACUUM;")?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "
             PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS memory_items (
-                id TEXT PRIMARY KEY,
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT UNIQUE NOT NULL,
                 scope TEXT NOT NULL,
                 category TEXT NOT NULL,
                 subject_key TEXT,
@@ -304,12 +369,12 @@ impl Ntkg {
                 to_id TEXT NOT NULL,
                 effective_from TEXT NOT NULL,
                 retired_at TEXT,
+                recorded_at TEXT NOT NULL DEFAULT '0001-01-01',
+                retired_recorded_at TEXT,
                 source_doc_id TEXT,
                 source_quote TEXT,
                 qualifiers TEXT
             );
-            CREATE INDEX IF NOT EXISTS idx_edges_from_dates
-                ON memory_edges(from_id, effective_from, retired_at);
             CREATE INDEX IF NOT EXISTS idx_edges_to ON memory_edges(to_id);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
                 ON memory_edges(from_id, rel_type, to_id, effective_from);
@@ -333,13 +398,25 @@ impl Ntkg {
                 .execute("ALTER TABLE memory_items ADD COLUMN source_loc TEXT", [])?;
         }
 
-        // Additive migration for v0.1.0 / v0.2.0 databases lacking edge provenance columns.
+        // Additive migration for older databases lacking edge provenance or bi-temporal columns.
         let mut ecols = HashSet::new();
         {
             let mut stmt = self.conn.prepare("PRAGMA table_info(memory_edges)")?;
             for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
                 ecols.insert(row?);
             }
+        }
+        if !ecols.contains("recorded_at") {
+            self.conn.execute(
+                "ALTER TABLE memory_edges ADD COLUMN recorded_at TEXT NOT NULL DEFAULT '0001-01-01'",
+                [],
+            )?;
+        }
+        if !ecols.contains("retired_recorded_at") {
+            self.conn.execute(
+                "ALTER TABLE memory_edges ADD COLUMN retired_recorded_at TEXT",
+                [],
+            )?;
         }
         if !ecols.contains("source_doc_id") {
             self.conn
@@ -353,6 +430,11 @@ impl Ntkg {
             self.conn
                 .execute("ALTER TABLE memory_edges ADD COLUMN qualifiers TEXT", [])?;
         }
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_edges_from_dates
+                ON memory_edges(from_id, effective_from, retired_at, recorded_at)",
+            [],
+        )?;
 
         // External-content FTS5 keyed by memory_items.rowid (no duplicate text, fast integer rowid join).
         // If an older v0.1.0 standalone memory_fts table exists, migrate it cleanly.
@@ -391,17 +473,50 @@ impl Ntkg {
 
     /// Register a verbatim source document with its SHA-256 digest so future fact and edge
     /// `source_quote` writes referencing `doc_id` are mechanically verified against `content`.
+    /// Idempotent when `sha256` matches; fails closed with `ErrorCode::Conflict` if `doc_id`
+    /// already exists with different content (use `add_source_with_replace(..., true)` to overwrite).
     pub fn add_source(
         &self,
         doc_id: &str,
         content: &str,
         recorded_at: &str,
     ) -> Result<SourceDoc> {
+        self.add_source_with_replace(doc_id, content, recorded_at, false)
+    }
+
+    pub fn add_source_with_replace(
+        &self,
+        doc_id: &str,
+        content: &str,
+        recorded_at: &str,
+        replace: bool,
+    ) -> Result<SourceDoc> {
         let doc_id = sanitize(doc_id, "doc_id")?;
         let content_clean = sanitize(content, "content")?;
         let recorded_at = validate_date(recorded_at, "recorded_at")?;
         let digest = sha256::sha256_hex(content_clean.as_bytes());
         let byte_len = content_clean.len();
+
+        let existing_sha: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sha256 FROM memory_sources WHERE doc_id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev) = existing_sha {
+            if prev != digest && !replace {
+                return Err(NtkgError::new(
+                    ErrorCode::Conflict,
+                    format!("source \"{doc_id}\" already exists with sha256:{prev}; refusing silent overwrite"),
+                    format!("Use a new versioned doc_id (e.g. \"{doc_id}-v2\") or pass `--replace` / `replace: true` explicitly."),
+                )
+                .with_details(json!({ "existing_sha256": prev, "new_sha256": digest }))
+                .into());
+            }
+        }
+
         self.conn.execute(
             "INSERT OR REPLACE INTO memory_sources (doc_id, sha256, content, recorded_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -427,13 +542,21 @@ impl Ntkg {
     }
 
     pub fn add_edge(&self, edge: &MemoryEdge) -> Result<()> {
-        let from_id = sanitize(&edge.from_id, "from_id")?;
-        let to_id = sanitize(&edge.to_id, "to_id")?;
+        let from_id = sanitize_id(&edge.from_id, "from_id")?;
+        let to_id = sanitize_id(&edge.to_id, "to_id")?;
         let rel = sanitize(&edge.rel_type, "rel_type")?;
         let effective_from = validate_date(&edge.effective_from, "effective_from")?;
         let retired_at = match edge.retired_at.as_deref() {
             Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
             _ => None,
+        };
+        let recorded_at = match edge.recorded_at.as_deref() {
+            Some(r) if !r.trim().is_empty() => validate_date(r, "recorded_at")?,
+            _ => effective_from.clone(),
+        };
+        let retired_recorded_at = match edge.retired_recorded_at.as_deref() {
+            Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_recorded_at")?),
+            _ => retired_at.clone(),
         };
         let source_doc_id = sanitize_opt(&edge.source_doc_id, "source_doc_id")?;
         let source_quote = sanitize_opt(&edge.source_quote, "source_quote")?;
@@ -448,11 +571,13 @@ impl Ntkg {
         };
         self.conn.execute(
             "INSERT INTO memory_edges
-                (from_id, rel_type, to_id, effective_from, retired_at, source_doc_id, source_quote, qualifiers)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                (from_id, rel_type, to_id, effective_from, retired_at, recorded_at, retired_recorded_at,
+                 source_doc_id, source_quote, qualifiers)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(from_id, rel_type, to_id, effective_from)
              DO UPDATE SET
                 retired_at = excluded.retired_at,
+                retired_recorded_at = COALESCE(excluded.retired_recorded_at, memory_edges.retired_recorded_at),
                 source_doc_id = COALESCE(excluded.source_doc_id, memory_edges.source_doc_id),
                 source_quote = COALESCE(excluded.source_quote, memory_edges.source_quote),
                 qualifiers = COALESCE(excluded.qualifiers, memory_edges.qualifiers)",
@@ -462,6 +587,8 @@ impl Ntkg {
                 to_id,
                 effective_from,
                 retired_at,
+                recorded_at,
+                retired_recorded_at,
                 source_doc_id,
                 source_quote,
                 qualifiers_str
@@ -472,39 +599,46 @@ impl Ntkg {
 
     pub fn insert(&self, item: &NewMemoryItem) -> Result<()> {
         let c = clean_new_item(item)?;
+        let tx = self
+            .conn
+            .unchecked_transaction()?;
         verify_quote_against_source(
-            &self.conn,
+            &tx,
             c.source_doc_id.as_deref(),
             c.source_quote.as_deref(),
         )?;
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO memory_items
                 (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
                  effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 c.id, c.scope, c.category, c.subject_key, c.title, c.body,
                 c.source_doc_id, c.source_quote, c.source_loc,
-                c.effective_from, c.recorded_at, c.updated_by
+                c.effective_from, c.retired_at, c.recorded_at, c.retired_recorded_at, c.replaced_by,
+                c.updated_by
             ],
         )?;
-        let rowid = self.conn.last_insert_rowid();
-        self.conn.execute(
+        let rowid = tx.last_insert_rowid();
+        tx.execute(
             "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
             params![rowid, c.title, c.body, c.category],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Bulk insert inside one SQLite transaction (used for fast seeding and benchmarks).
+    /// Bulk insert inside one SQLite IMMEDIATE transaction (used for fast seeding and benchmarks).
     pub fn insert_batch(&mut self, items: &[NewMemoryItem]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         {
             let mut istmt = tx.prepare(
                 "INSERT INTO memory_items
                     (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
                      effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             let mut fstmt = tx.prepare(
                 "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
@@ -519,7 +653,8 @@ impl Ntkg {
                 istmt.execute(params![
                     c.id, c.scope, c.category, c.subject_key, c.title, c.body,
                     c.source_doc_id, c.source_quote, c.source_loc,
-                    c.effective_from, c.recorded_at, c.updated_by
+                    c.effective_from, c.retired_at, c.recorded_at, c.retired_recorded_at, c.replaced_by,
+                    c.updated_by
                 ])?;
                 let rowid = tx.last_insert_rowid();
                 fstmt.execute(params![rowid, c.title, c.body, c.category])?;
@@ -538,8 +673,7 @@ impl Ntkg {
     }
 
     /// Insert with contradiction policy plus an optional optimistic concurrency guard
-    /// (`expected_active_id`): if provided, fails closed with `ErrorCode::Conflict` unless the
-    /// sole active fact for `(scope, category, subject_key)` equals `expected_active_id`.
+    /// (`expected_active_id`): uses `BEGIN IMMEDIATE` so concurrent writers serialize cleanly.
     pub fn insert_checked_cas(
         &mut self,
         item: &NewMemoryItem,
@@ -548,19 +682,23 @@ impl Ntkg {
     ) -> Result<InsertOutcome> {
         let c = clean_new_item(item)?;
         let expected = match expected_active_id {
-            Some(e) => Some(sanitize(e, "expected_active_id")?),
+            Some(e) => Some(sanitize_id(e, "expected_active_id")?),
             None => None,
         };
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let outcome = insert_checked_tx(&tx, &c, policy, expected.as_deref())?;
         tx.commit()?;
         Ok(outcome)
     }
 
     pub fn supersede(&mut self, old_id: &str, replacement: &NewMemoryItem) -> Result<()> {
-        let old_id = sanitize(old_id, "old_id")?;
+        let old_id = sanitize_id(old_id, "old_id")?;
         let c = clean_new_item(replacement)?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_quote_against_source(
             &tx,
             c.source_doc_id.as_deref(),
@@ -630,7 +768,9 @@ impl Ntkg {
             None => retired_at.clone(),
         };
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE memory_items
                 SET retired_at = ?1, retired_recorded_at = ?2
@@ -687,7 +827,7 @@ impl Ntkg {
         let mut outgoing_edges = Vec::new();
         let mut ostmt = self.conn.prepare(
             "SELECT from_id, rel_type, to_id, effective_from, retired_at,
-                    source_doc_id, source_quote, qualifiers
+                    recorded_at, retired_recorded_at, source_doc_id, source_quote, qualifiers
                FROM memory_edges WHERE from_id = ?1 ORDER BY effective_from, rel_type, to_id",
         )?;
         for row in ostmt.query_map(params![id], row_to_edge)? {
@@ -697,7 +837,7 @@ impl Ntkg {
         let mut incoming_edges = Vec::new();
         let mut istmt = self.conn.prepare(
             "SELECT from_id, rel_type, to_id, effective_from, retired_at,
-                    source_doc_id, source_quote, qualifiers
+                    recorded_at, retired_recorded_at, source_doc_id, source_quote, qualifiers
                FROM memory_edges WHERE to_id = ?1 ORDER BY effective_from, rel_type, from_id",
         )?;
         for row in istmt.query_map(params![id], row_to_edge)? {
@@ -725,7 +865,7 @@ impl Ntkg {
         };
         let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
 
-        // If `key` matches an item id with a subject_key, expand to that subject_key's lineage.
+        // If `key` matches an item id with a subject_key (within optional scope), expand its lineage.
         let mut target_subject: Option<(String, String, String)> = None;
         if let Some((sc, cat, Some(sk))) = self
             .conn
@@ -742,7 +882,9 @@ impl Ntkg {
             )
             .optional()?
         {
-            target_subject = Some((sc, cat, sk));
+            if scope_norm.as_deref().is_none_or(|s| s == sc) {
+                target_subject = Some((sc, cat, sk));
+            }
         }
 
         let mut versions = Vec::new();
@@ -1044,14 +1186,17 @@ impl Ntkg {
         })
     }
 
-    /// Atomically import JSONL records (`item`, `alias`, `edge`) inside a single transaction.
+    /// Atomically import JSONL records (`source`, `item`, `alias`, `edge`) inside one IMMEDIATE transaction.
     pub fn import_jsonl<R: BufRead>(
         &mut self,
         reader: R,
         policy: ConflictPolicy,
     ) -> Result<ImportReport> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut report = ImportReport {
+            sources_imported: 0,
             items_imported: 0,
             aliases_imported: 0,
             edges_imported: 0,
@@ -1069,10 +1214,22 @@ impl Ntkg {
                 NtkgError::new(
                     ErrorCode::ValidationError,
                     format!("line {}: invalid JSONL record: {e}", idx + 1),
-                    "Each line must be JSON with `\"kind\": \"item\" | \"alias\" | \"edge\"`.",
+                    "Each line must be JSON with `\"kind\": \"source\" | \"item\" | \"alias\" | \"edge\"`.",
                 )
             })?;
             match rec {
+                JsonlRecord::Source(src) => {
+                    let doc_id = sanitize(&src.doc_id, "doc_id")?;
+                    let content = sanitize(&src.content, "content")?;
+                    let rec_at = validate_date(&src.recorded_at, "recorded_at")?;
+                    let digest = sha256::sha256_hex(content.as_bytes());
+                    tx.execute(
+                        "INSERT OR REPLACE INTO memory_sources (doc_id, sha256, content, recorded_at)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        params![doc_id, digest, content, rec_at],
+                    )?;
+                    report.sources_imported += 1;
+                }
                 JsonlRecord::Item(item) => {
                     let c = clean_new_item(&item)?;
                     let out = insert_checked_tx(&tx, &c, policy, None)?;
@@ -1091,13 +1248,21 @@ impl Ntkg {
                     report.aliases_imported += 1;
                 }
                 JsonlRecord::Edge(edge) => {
-                    let from_id = sanitize(&edge.from_id, "from_id")?;
-                    let to_id = sanitize(&edge.to_id, "to_id")?;
+                    let from_id = sanitize_id(&edge.from_id, "from_id")?;
+                    let to_id = sanitize_id(&edge.to_id, "to_id")?;
                     let rel = sanitize(&edge.rel_type, "rel_type")?;
                     let eff = validate_date(&edge.effective_from, "effective_from")?;
                     let ret = match edge.retired_at.as_deref() {
                         Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
                         _ => None,
+                    };
+                    let rec_at = match edge.recorded_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => validate_date(r, "recorded_at")?,
+                        _ => eff.clone(),
+                    };
+                    let ret_rec = match edge.retired_recorded_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_recorded_at")?),
+                        _ => ret.clone(),
                     };
                     let sdoc = sanitize_opt(&edge.source_doc_id, "source_doc_id")?;
                     let squote = sanitize_opt(&edge.source_quote, "source_quote")?;
@@ -1112,15 +1277,17 @@ impl Ntkg {
                     };
                     tx.execute(
                         "INSERT INTO memory_edges
-                            (from_id, rel_type, to_id, effective_from, retired_at, source_doc_id, source_quote, qualifiers)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                            (from_id, rel_type, to_id, effective_from, retired_at, recorded_at, retired_recorded_at,
+                             source_doc_id, source_quote, qualifiers)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                          ON CONFLICT(from_id, rel_type, to_id, effective_from)
                          DO UPDATE SET
                             retired_at = excluded.retired_at,
+                            retired_recorded_at = COALESCE(excluded.retired_recorded_at, memory_edges.retired_recorded_at),
                             source_doc_id = COALESCE(excluded.source_doc_id, memory_edges.source_doc_id),
                             source_quote = COALESCE(excluded.source_quote, memory_edges.source_quote),
                             qualifiers = COALESCE(excluded.qualifiers, memory_edges.qualifiers)",
-                        params![from_id, rel, to_id, eff, ret, sdoc, squote, quals],
+                        params![from_id, rel, to_id, eff, ret, rec_at, ret_rec, sdoc, squote, quals],
                     )?;
                     report.edges_imported += 1;
                 }
@@ -1131,9 +1298,24 @@ impl Ntkg {
         Ok(report)
     }
 
-    /// Export all items, aliases, and edges as JSONL.
+    /// Losslessly export all sources, items (including retirement/replacement state), aliases, and edges as JSONL.
     pub fn export_jsonl<W: Write>(&self, mut writer: W) -> Result<usize> {
         let mut count = 0usize;
+
+        let mut src_stmt = self.conn.prepare(
+            "SELECT doc_id, content, recorded_at FROM memory_sources ORDER BY recorded_at ASC, doc_id ASC",
+        )?;
+        for row in src_stmt.query_map([], |r| {
+            Ok(SourceRecord {
+                doc_id: r.get(0)?,
+                content: r.get(1)?,
+                recorded_at: r.get(2)?,
+            })
+        })? {
+            let rec = JsonlRecord::Source(row?);
+            writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
+            count += 1;
+        }
 
         let sql = format!("SELECT {ITEM_COLS} FROM memory_items ORDER BY recorded_at ASC, id ASC");
         let mut stmt = self.conn.prepare(&sql)?;
@@ -1151,6 +1333,9 @@ impl Ntkg {
                 source_loc: it.source_loc,
                 effective_from: it.effective_from,
                 recorded_at: Some(it.recorded_at),
+                retired_at: it.retired_at,
+                retired_recorded_at: it.retired_recorded_at,
+                replaced_by: it.replaced_by,
                 updated_by: it.updated_by,
             });
             writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
@@ -1174,7 +1359,7 @@ impl Ntkg {
 
         let mut estmt = self.conn.prepare(
             "SELECT from_id, rel_type, to_id, effective_from, retired_at,
-                    source_doc_id, source_quote, qualifiers
+                    recorded_at, retired_recorded_at, source_doc_id, source_quote, qualifiers
                FROM memory_edges ORDER BY id ASC",
         )?;
         for row in estmt.query_map([], row_to_edge)? {
@@ -1455,8 +1640,8 @@ impl Ntkg {
             }
         }
         if !check_terms.is_empty()
-            && expanded_aliases.is_empty()
             && missing_terms.len() * 2 > check_terms.len()
+            && (expanded_aliases.is_empty() || missing_terms.len() >= 2)
         {
             return Ok(empty_result(fts_terms, missing_terms, expanded_aliases, &as_of));
         }
@@ -1477,8 +1662,13 @@ impl Ntkg {
                       JOIN memory_items m ON m.id = e.to_id
                      WHERE w.depth < ?6
                        AND instr(w.visited, ',' || e.to_id || ',') = 0
+                       AND e.recorded_at <= ?3
                        AND e.effective_from <= ?2
-                       AND (e.retired_at IS NULL OR e.retired_at > ?2)
+                       AND (
+                           e.retired_at IS NULL
+                           OR e.retired_at > ?2
+                           OR (e.retired_recorded_at IS NOT NULL AND e.retired_recorded_at > ?3)
+                       )
                        AND (m.scope = 'company' OR m.scope = ?4 OR m.scope = ?5)
                        AND m.recorded_at <= ?3
                        AND m.effective_from <= ?2
@@ -1543,9 +1733,17 @@ impl Ntkg {
                     )
                 })?;
                 let policy = match args.get("conflict_policy").and_then(Value::as_str) {
+                    None | Some("warn") => ConflictPolicy::Warn,
                     Some("reject") => ConflictPolicy::Reject,
                     Some("auto_supersede") => ConflictPolicy::AutoSupersede,
-                    _ => ConflictPolicy::Warn,
+                    Some(other) => {
+                        return Err(NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("invalid conflict_policy \"{other}\""),
+                            "Use one of: \"reject\", \"warn\", or \"auto_supersede\".",
+                        )
+                        .into());
+                    }
                 };
                 let expected = args.get("expected_active_id").and_then(Value::as_str);
                 let out = self.insert_checked_cas(&item, policy, expected)?;
@@ -1609,7 +1807,8 @@ impl Ntkg {
                 let doc_id = require_str(args, "doc_id")?;
                 let content = require_str(args, "content")?;
                 let recorded_at = require_str(args, "recorded_at")?;
-                let out = self.add_source(doc_id, content, recorded_at)?;
+                let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+                let out = self.add_source_with_replace(doc_id, content, recorded_at, replace)?;
                 Ok(serde_json::to_value(out)?)
             }
             "ntkg_alias" => {
@@ -1759,17 +1958,19 @@ fn insert_checked_tx(
     verify_quote_against_source(tx, c.source_doc_id.as_deref(), c.source_quote.as_deref())?;
 
     let mut active_conflicts = Vec::new();
-    if let Some(ref key) = c.subject_key {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM memory_items
-              WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
-                AND retired_at IS NULL AND id != ?4
-              ORDER BY effective_from, id",
-        )?;
-        for row in stmt.query_map(params![c.scope, c.category, key, c.id], |r| {
-            r.get::<_, String>(0)
-        })? {
-            active_conflicts.push(row?);
+    if c.retired_at.is_none() {
+        if let Some(ref key) = c.subject_key {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM memory_items
+                  WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
+                    AND retired_at IS NULL AND id != ?4
+                  ORDER BY effective_from, id",
+            )?;
+            for row in stmt.query_map(params![c.scope, c.category, key, c.id], |r| {
+                r.get::<_, String>(0)
+            })? {
+                active_conflicts.push(row?);
+            }
         }
     }
 
@@ -1831,11 +2032,12 @@ fn insert_checked_tx(
         "INSERT INTO memory_items
             (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
              effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             c.id, c.scope, c.category, c.subject_key, c.title, c.body,
             c.source_doc_id, c.source_quote, c.source_loc,
-            c.effective_from, c.recorded_at, c.updated_by
+            c.effective_from, c.retired_at, c.recorded_at, c.retired_recorded_at, c.replaced_by,
+            c.updated_by
         ],
     )?;
     let rowid = tx.last_insert_rowid();
@@ -1881,7 +2083,7 @@ fn row_to_item_offset(r: &rusqlite::Row<'_>, o: usize) -> rusqlite::Result<Memor
 }
 
 fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEdge> {
-    let qual_raw: Option<String> = r.get(7)?;
+    let qual_raw: Option<String> = r.get(9)?;
     let qualifiers = qual_raw.and_then(|s| serde_json::from_str(&s).ok());
     Ok(MemoryEdge {
         from_id: r.get(0)?,
@@ -1889,8 +2091,10 @@ fn row_to_edge(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryEdge> {
         to_id: r.get(2)?,
         effective_from: r.get(3)?,
         retired_at: r.get(4)?,
-        source_doc_id: r.get(5)?,
-        source_quote: r.get(6)?,
+        recorded_at: r.get(5)?,
+        retired_recorded_at: r.get(6)?,
+        source_doc_id: r.get(7)?,
+        source_quote: r.get(8)?,
         qualifiers,
     })
 }
@@ -2007,6 +2211,9 @@ mod tests {
             source_loc: None,
             effective_from: eff.into(),
             recorded_at: rec.map(str::to_string),
+            retired_at: None,
+            retired_recorded_at: None,
+            replaced_by: None,
             updated_by: "admin".into(),
         }
     }
@@ -2052,6 +2259,8 @@ mod tests {
             to_id: "prod-emergic-price".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            recorded_at: None,
+            retired_recorded_at: None,
             source_doc_id: None,
             source_quote: None,
             qualifiers: None,
@@ -2062,6 +2271,8 @@ mod tests {
             to_id: "sales-discount".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            recorded_at: None,
+            retired_recorded_at: None,
             source_doc_id: None,
             source_quote: None,
             qualifiers: None,
@@ -2072,6 +2283,8 @@ mod tests {
             to_id: "prod-emergic".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            recorded_at: None,
+            retired_recorded_at: None,
             source_doc_id: None,
             source_quote: None,
             qualifiers: None,
@@ -2217,6 +2430,8 @@ mod tests {
             to_id: "prod-emergic-price".into(),
             effective_from: "2026-01-01".into(),
             retired_at: None,
+            recorded_at: None,
+            retired_recorded_at: None,
             source_doc_id: None,
             source_quote: None,
             qualifiers: None,

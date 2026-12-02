@@ -7,14 +7,13 @@ root = pathlib.Path(__file__).resolve().parent.parent
 data = json.loads((root / "marketing" / "bench-results.json").read_text())
 r10, r100 = data["runs"][0], data["runs"][1]
 
-# Horizontal bar chart comparing query p50 latency (lower is better)
 rows = [
-    ("100K facts — pre-opt (standalone FTS5)", r100["pre_opt_p50_ms"], "#475569"),
-    ("100K facts — v0.1.0 baseline", r100["v0_1_p50_ms"], "#64748b"),
-    ("100K facts — v0.3.0 (external FTS5 + top-K)", r100["v0_3_p50_ms"], "#38bdf8"),
-    ("10K facts — pre-opt (standalone FTS5)", r10["pre_opt_p50_ms"], "#475569"),
-    ("10K facts — v0.1.0 baseline", r10["v0_1_p50_ms"], "#64748b"),
-    ("10K facts — v0.3.0 (external FTS5 + top-K)", r10["v0_3_p50_ms"], "#34d399"),
+    ("100K facts — pre-opt p50 (standalone FTS5)", r100["pre_opt_p50_ms"], "#475569"),
+    ("100K facts — v0.4.0 p95 (selective / tail)", r100["v0_4_p95_ms"], "#60a5fa"),
+    ("100K facts — v0.4.0 p50 (median)", r100["v0_4_p50_ms"], "#38bdf8"),
+    ("10K facts — pre-opt p50 (standalone FTS5)", r10["pre_opt_p50_ms"], "#475569"),
+    ("10K facts — v0.4.0 p95 (selective / tail)", r10["v0_4_p95_ms"], "#6ee7b7"),
+    ("10K facts — v0.4.0 p50 (median)", r10["v0_4_p50_ms"], "#34d399"),
 ]
 
 max_val = max(v for _, v, _ in rows)
@@ -27,14 +26,14 @@ top_y = 78
 lines = [
     f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
     f'  <rect width="{W}" height="{H}" rx="12" fill="#0b0f17"/>',
-    '  <text x="28" y="36" fill="#f8fafc" font-family="SF Pro Display, -apple-system, Helvetica Neue, sans-serif" font-size="20" font-weight="600">Scoped bi-temporal query p50 latency (ms, lower is better)</text>',
-    '  <text x="28" y="56" fill="#94a3b8" font-family="SF Mono, Menlo, monospace" font-size="12">Apple Silicon release build · 200 queries · 2-hop recursive CTE + ACL + check_answerable</text>',
+    '  <text x="28" y="36" fill="#f8fafc" font-family="SF Pro Display, -apple-system, Helvetica Neue, sans-serif" font-size="20" font-weight="600">Scoped bi-temporal query latency: p50 and p95 (ms, lower is better)</text>',
+    '  <text x="28" y="56" fill="#94a3b8" font-family="SF Mono, Menlo, monospace" font-size="12">Apple Silicon release · 16 topics · 10% retired · 500 2-hop chains · aliases · category filter</text>',
 ]
 
 for idx, (label, val, color) in enumerate(rows):
     y = top_y + idx * row_h
     bw = max(4.0, (val / max_val) * bar_max_w)
-    is_new = "v0.3.0" in label
+    is_new = "v0.4.0" in label
     txt_fill = "#f8fafc" if is_new else "#94a3b8"
     val_fill = color if is_new else "#cbd5e1"
     weight = "600" if is_new else "400"
@@ -49,7 +48,7 @@ for idx, (label, val, color) in enumerate(rows):
     )
 
 lines.append(
-    f'  <text x="28" y="{H - 18}" fill="#64748b" font-family="SF Mono, Menlo, monospace" font-size="11">DB size at 100K facts: {r100["db_size_mb"]} MB · Ingest: {r100["ingest_facts_per_sec"]:,} facts/s · Source: marketing/bench-results.json</text>'
+    f'  <text x="28" y="{H - 18}" fill="#64748b" font-family="SF Mono, Menlo, monospace" font-size="11">100K post-checkpoint DB: {r100["db_size_mb"]} MB · Ingest: {r100["ingest_facts_per_sec"]:,} facts/s · p99: {r100["v0_4_p99_ms"]} ms · marketing/bench-results.json</text>'
 )
 lines.append("</svg>")
 

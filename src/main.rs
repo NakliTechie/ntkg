@@ -14,7 +14,7 @@ use ntkg::{classify_error, CallerContext, ConflictPolicy, MemoryEdge, NewMemoryI
 #[command(
     name = "ntkg",
     version,
-    about = "Single-file bi-temporal knowledge graph, ontology, and MCP server over SQLite + FTS5."
+    about = "Single-file bi-temporal knowledge graph and stdio MCP server in Rust over SQLite + FTS5."
 )]
 struct Cli {
     /// Path to SQLite database file (created if missing).
@@ -111,6 +111,7 @@ enum Cmd {
         #[arg(long)] doc_id: String,
         #[arg(long)] content: String,
         #[arg(long)] recorded_at: String,
+        #[arg(long)] replace: bool,
     },
     /// Register a scoped alias/synonym.
     Alias {
@@ -118,13 +119,15 @@ enum Cmd {
         #[arg(long)] canonical: String,
         #[arg(long, default_value = "company")] scope: String,
     },
-    /// Add a typed directed edge between two facts with optional provenance and qualifiers.
+    /// Add a typed directed bi-temporal edge between two facts with optional provenance and qualifiers.
     Edge {
         #[arg(long)] from_id: String,
         #[arg(long)] rel_type: String,
         #[arg(long)] to_id: String,
         #[arg(long)] effective_from: String,
         #[arg(long)] retired_at: Option<String>,
+        #[arg(long)] recorded_at: Option<String>,
+        #[arg(long)] retired_recorded_at: Option<String>,
         #[arg(long)] source_doc_id: Option<String>,
         #[arg(long)] source_quote: Option<String>,
         #[arg(long)] qualifiers: Option<String>,
@@ -177,7 +180,12 @@ enum Cmd {
     /// Run deterministic retrieval quality evaluation (Hit@1, Hit@3, MRR, false-answerable rate).
     Eval,
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
-    Mcp,
+    Mcp {
+        /// Optional server-bound team scope enforced on retrieval/listing calls.
+        #[arg(long)] lock_team: Option<String>,
+        /// Optional server-bound user scope enforced on retrieval/listing calls.
+        #[arg(long)] lock_user: Option<String>,
+    },
 }
 
 fn run_bench(facts: usize, queries: usize) -> Result<()> {
@@ -185,22 +193,40 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
     let _ = std::fs::remove_file(&tmp_path);
 
     let mut store = Ntkg::open(&tmp_path)?;
-    let categories = ["hr", "holidays", "products", "sales", "it_policy"];
-    let scopes = ["company", "dept:sales", "dept:it", "dept:eng", "company"];
+    store.add_alias("pto", "annual leave", "company")?;
+    store.add_alias("wfh", "remote work", "company")?;
+    store.add_alias("r&d", "research development", "company")?;
+
+    let categories = ["hr", "holidays", "products", "sales", "it_policy", "finance", "legal", "ops"];
+    let scopes = ["company", "dept:sales", "dept:it", "dept:eng", "company", "user:alice"];
     let topics = [
-        ("annual leave", "carry forward entitlement policy"),
+        ("annual leave", "carry forward entitlement vacation"),
         ("travel reimbursement", "domestic economy flight hotel cap"),
         ("discount approval", "sales vp sign-off enterprise pricing"),
-        ("usb storage", "mdm encrypted removable device rule"),
+        ("usb storage", "mdm encrypted removable device lockdown"),
         ("vpn ssh", "tailscale hardware key mfa production"),
         ("diwali holiday", "office closure calendar festival"),
         ("pilot trial", "thirty day onboarding seats workshop"),
         ("api key rotation", "ninety day credential offboarding"),
+        ("remote work", "hybrid stipends ergonomic desk monitor"),
+        ("research development", "tax credit engineering prototype grant"),
+        ("nda retention", "confidentiality vendor contract clause"),
+        ("incident response", "pagerduty sev1 postmortem timeline"),
+        ("payroll cycle", "monthly salary disbursement payslip"),
+        ("laptop refresh", "thirty six month hardware replacement"),
+        ("expense audit", "receipt threshold finance controller"),
+        ("conference budget", "speaker travel registration allowance"),
     ];
 
     let mut batch = Vec::with_capacity(facts);
     for i in 0..facts {
         let (t_name, t_body) = topics[i % topics.len()];
+        // 10% of facts are retired historical versions
+        let retired_at = if i % 10 == 9 {
+            Some("2026-03-01".to_string())
+        } else {
+            None
+        };
         batch.push(NewMemoryItem {
             id: format!("fact-{i:06}"),
             scope: scopes[i % scopes.len()].into(),
@@ -217,6 +243,9 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
             source_loc: None,
             effective_from: "2026-01-01".into(),
             recorded_at: Some("2026-01-01".into()),
+            retired_at: retired_at.clone(),
+            retired_recorded_at: retired_at,
+            replaced_by: None,
             updated_by: "bench".into(),
         });
     }
@@ -225,43 +254,50 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
     store.insert_batch(&batch)?;
     let ingest_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Add 1000 chained edges (2-hop chains)
-    for i in (0..facts.min(1000)).step_by(2) {
-        if i + 1 < facts {
-            store.add_edge(&MemoryEdge {
-                from_id: format!("fact-{i:06}"),
-                rel_type: "RELATED_TO".into(),
-                to_id: format!("fact-{:06}", i + 1),
-                effective_from: "2026-01-01".into(),
-                retired_at: None,
-                source_doc_id: None,
-                source_quote: None,
-                qualifiers: None,
-            })?;
+    // Add 500 true 2-hop chains (1,000 directed edges: i -> i+1 -> i+2)
+    for i in (0..facts.min(1500)).step_by(3) {
+        if i + 2 < facts {
+            for (a, b, rel) in [(i, i + 1, "DEPENDS_ON"), (i + 1, i + 2, "GOVERNED_BY")] {
+                store.add_edge(&MemoryEdge {
+                    from_id: format!("fact-{a:06}"),
+                    rel_type: rel.into(),
+                    to_id: format!("fact-{b:06}"),
+                    effective_from: "2026-01-01".into(),
+                    retired_at: None,
+                    recorded_at: Some("2026-01-01".into()),
+                    retired_recorded_at: None,
+                    source_doc_id: None,
+                    source_quote: None,
+                    qualifiers: None,
+                })?;
+            }
         }
     }
 
-    let sample_queries = [
-        "annual leave carry forward",
-        "domestic flight hotel cap",
-        "discount approval enterprise pricing",
-        "usb encrypted removable device",
-        "tailscale hardware key production",
-        "bitcoin ethereum reimbursement",
+    // Mix of normal, alias, category-filtered, and unanswerable queries
+    let sample_queries: [(&str, Option<&str>); 8] = [
+        ("How many PTO carry forward days?", None),
+        ("domestic flight hotel cap", Some("holidays")),
+        ("discount approval enterprise pricing", None),
+        ("usb encrypted removable device", None),
+        ("tailscale hardware key production", None),
+        ("r&d prototype tax credit", None),
+        ("pagerduty sev1 postmortem timeline", None),
+        ("bitcoin ethereum reimbursement", None),
     ];
 
     let mut latencies_ms = Vec::with_capacity(queries);
     let mut by_q: Vec<Vec<f64>> = vec![Vec::new(); sample_queries.len()];
     for i in 0..queries {
         let qi = i % sample_queries.len();
-        let q = sample_queries[qi];
+        let (q, cat) = sample_queries[qi];
         let qt0 = Instant::now();
         let _ = store.retrieve_bitemporal(
             q,
             CallerContext {
                 team: Some("sales"),
-                user: None,
-                category: None,
+                user: Some("alice"),
+                category: cat,
             },
             "2026-06-01",
             None,
@@ -280,7 +316,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
     let per_query: serde_json::Map<String, Value> = sample_queries
         .iter()
         .enumerate()
-        .map(|(idx, q)| {
+        .map(|(idx, (q, _))| {
             let v = &mut by_q[idx];
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let q50 = v[v.len() / 2];
@@ -288,6 +324,8 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
         })
         .collect();
 
+    // Checkpoint WAL into main .sqlite file before measuring true on-disk size
+    store.checkpoint_truncate()?;
     let db_bytes = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     drop(store);
     let _ = std::fs::remove_file(&tmp_path);
@@ -298,6 +336,8 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
         "{}",
         serde_json::to_string_pretty(&json!({
             "facts": facts,
+            "retired_pct": 10,
+            "two_hop_chains": facts.min(1500) / 3,
             "queries": queries,
             "ingest_ms": (ingest_ms * 10.0).round() / 10.0,
             "ingest_facts_per_sec": (facts as f64 / (ingest_ms / 1000.0)).round(),
@@ -316,18 +356,10 @@ fn run_eval() -> Result<()> {
     s.add_alias("pto", "annual leave", "company")?;
     s.add_alias("r&d", "research development", "company")?;
     s.add_alias("c++", "cpp systems", "dept:eng")?;
+    s.add_alias("wfh", "remote work", "company")?;
 
-    let seed_items = [
-        ("hr-leave-2025", "company", "hr", Some("annual_leave"), "Annual leave (2025)", "18 days annual leave", "2025-01-01", None),
-        ("hr-travel", "company", "hr", None, "Travel reimbursement", "Economy flights and hotel cap INR 7500", "2026-01-01", None),
-        ("fin-travel", "company", "finance", None, "Travel budget code", "Charge domestic flights to cost center 402", "2026-01-01", None),
-        ("rd-grant", "company", "finance", None, "Research development credit", "Research and development expenses qualify for tax credit", "2026-01-01", None),
-        ("eng-cpp", "dept:eng", "eng", None, "CPP systems style", "Use Cpp20 and address sanitizer on CI", "2026-01-01", None),
-        ("sales-disc", "dept:sales", "sales", None, "Discount approval", "Discounts over 20 percent require CFO sign-off", "2026-01-01", None),
-        ("user-maya", "user:maya", "personal", None, "Maya timezone", "Maya works in IST mornings", "2026-01-01", None),
-    ];
-    for (id, sc, cat, sk, title, body, eff, rec) in seed_items {
-        s.insert(&NewMemoryItem {
+    let mk = |id: &str, sc: &str, cat: &str, sk: Option<&str>, title: &str, body: &str, eff: &str, rec: Option<&str>| {
+        NewMemoryItem {
             id: id.into(),
             scope: sc.into(),
             category: cat.into(),
@@ -339,26 +371,61 @@ fn run_eval() -> Result<()> {
             source_loc: None,
             effective_from: eff.into(),
             recorded_at: rec.map(str::to_string),
+            retired_at: None,
+            retired_recorded_at: None,
+            replaced_by: None,
             updated_by: "eval".into(),
-        })?;
+        }
+    };
+
+    let seed_items = [
+        ("hr-leave-2025", "company", "hr", Some("annual_leave"), "Annual leave (2025)", "18 days annual leave per year", "2025-01-01", None),
+        ("hr-travel", "company", "hr", None, "Travel reimbursement", "Economy flights and hotel cap INR 7500", "2026-01-01", None),
+        ("fin-travel", "company", "finance", None, "Travel budget code", "Charge domestic flights to cost center 402", "2026-01-01", None),
+        ("rd-grant", "company", "finance", None, "Research development credit", "Research and development expenses qualify for tax credit", "2026-01-01", None),
+        ("eng-cpp", "dept:eng", "eng", None, "CPP systems style", "Use Cpp20 and address sanitizer on CI", "2026-01-01", None),
+        ("sales-disc", "dept:sales", "sales", None, "Discount approval", "Discounts over 20 percent require CFO sign-off", "2026-01-01", None),
+        ("user-maya", "user:maya", "personal", None, "Maya timezone", "Maya works in IST mornings", "2026-01-01", None),
+        ("wfh-2026", "company", "hr", None, "Remote work stipend", "Remote work ergonomic chair allowance INR 15000", "2026-01-01", None),
+        ("svc-gw", "company", "eng", None, "Aurora gateway", "Primary ingress router for Aurora", "2026-01-01", None),
+        ("svc-auth", "company", "eng", None, "Token signer", "Ed25519 JWT issuer", "2026-01-01", None),
+        ("svc-hsm", "dept:it", "it_policy", None, "HSM key store", "FIPS hardware security module", "2026-01-01", None),
+        ("retired-fax", "company", "ops", None, "Fax gateway", "Legacy fax line 555-0199", "2025-01-01", None),
+    ];
+    for (id, sc, cat, sk, title, body, eff, rec) in seed_items {
+        s.insert(&mk(id, sc, cat, sk, title, body, eff, rec))?;
+    }
+    // Add 24 distractor facts across categories/scopes so retrieval runs against a 37-fact corpus
+    for i in 0..24 {
+        s.insert(&mk(
+            &format!("dist-{i:02}"),
+            if i % 3 == 0 { "dept:ops" } else { "company" },
+            if i % 2 == 0 { "ops" } else { "general" },
+            None,
+            &format!("Operational note {i}"),
+            &format!("Standard checklist item {i} for quarterly review and audit."),
+            "2026-01-01",
+            None,
+        ))?;
     }
     s.supersede(
         "hr-leave-2025",
-        &NewMemoryItem {
-            id: "hr-leave-2026".into(),
-            scope: "company".into(),
-            category: "hr".into(),
-            subject_key: Some("annual_leave".into()),
-            title: "Annual leave (2026)".into(),
-            body: "24 days annual leave".into(),
-            source_doc_id: None,
-            source_quote: None,
-            source_loc: None,
-            effective_from: "2026-04-01".into(),
-            recorded_at: Some("2026-04-05".into()),
-            updated_by: "eval".into(),
-        },
+        &mk("hr-leave-2026", "company", "hr", Some("annual_leave"), "Annual leave (2026)", "24 days annual leave per year", "2026-04-01", Some("2026-04-05")),
     )?;
+    s.retire("retired-fax", "2026-01-01", Some("2026-01-01"))?;
+
+    s.add_edge(&MemoryEdge {
+        from_id: "svc-gw".into(), rel_type: "CALLS".into(), to_id: "svc-auth".into(),
+        effective_from: "2026-01-01".into(), retired_at: None,
+        recorded_at: Some("2026-01-01".into()), retired_recorded_at: None,
+        source_doc_id: None, source_quote: None, qualifiers: None,
+    })?;
+    s.add_edge(&MemoryEdge {
+        from_id: "svc-auth".into(), rel_type: "USES".into(), to_id: "svc-hsm".into(),
+        effective_from: "2026-01-01".into(), retired_at: None,
+        recorded_at: Some("2026-02-01".into()), retired_recorded_at: None,
+        source_doc_id: None, source_quote: None, qualifiers: None,
+    })?;
 
     struct Case<'a> {
         query: &'a str,
@@ -368,21 +435,30 @@ fn run_eval() -> Result<()> {
         as_of: &'a str,
         known_as_of: Option<&'a str>,
         expected_id: Option<&'a str>,
+        expected_related: Option<&'a str>,
     }
 
     let cases = [
-        Case { query: "How many PTO days?", team: None, user: None, category: None, as_of: "2026-04-15", known_as_of: Some("2026-04-02"), expected_id: Some("hr-leave-2025") },
-        Case { query: "How many PTO days?", team: None, user: None, category: None, as_of: "2026-04-15", known_as_of: Some("2026-04-06"), expected_id: Some("hr-leave-2026") },
-        Case { query: "r&d tax credit", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("rd-grant") },
-        Case { query: "c++ sanitizer", team: Some("eng"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("eng-cpp") },
-        Case { query: "c++ sanitizer", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
-        Case { query: "travel flights", team: None, user: None, category: Some("hr"), as_of: "2026-06-01", known_as_of: None, expected_id: Some("hr-travel") },
-        Case { query: "travel flights", team: None, user: None, category: Some("finance"), as_of: "2026-06-01", known_as_of: None, expected_id: Some("fin-travel") },
-        Case { query: "discount CFO sign-off", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("sales-disc") },
-        Case { query: "discount CFO sign-off", team: Some("eng"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
-        Case { query: "Maya timezone IST", team: None, user: Some("maya"), category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("user-maya") },
-        Case { query: "Maya timezone IST", team: None, user: Some("other"), category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
-        Case { query: "Bitcoin reimbursement yacht", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None },
+        Case { query: "How many PTO days?", team: None, user: None, category: None, as_of: "2026-04-15", known_as_of: Some("2026-04-02"), expected_id: Some("hr-leave-2025"), expected_related: None },
+        Case { query: "How many PTO days?", team: None, user: None, category: None, as_of: "2026-04-15", known_as_of: Some("2026-04-06"), expected_id: Some("hr-leave-2026"), expected_related: None },
+        Case { query: "r&d tax credit", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("rd-grant"), expected_related: None },
+        Case { query: "c++ sanitizer", team: Some("eng"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("eng-cpp"), expected_related: None },
+        Case { query: "c++ sanitizer", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "wfh ergonomic chair", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("wfh-2026"), expected_related: None },
+        Case { query: "travel flights", team: None, user: None, category: Some("hr"), as_of: "2026-06-01", known_as_of: None, expected_id: Some("hr-travel"), expected_related: None },
+        Case { query: "travel flights", team: None, user: None, category: Some("finance"), as_of: "2026-06-01", known_as_of: None, expected_id: Some("fin-travel"), expected_related: None },
+        Case { query: "travel flights", team: None, user: None, category: Some("legal"), as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "discount CFO sign-off", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("sales-disc"), expected_related: None },
+        Case { query: "discount CFO sign-off", team: Some("eng"), user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "Maya timezone IST", team: None, user: Some("maya"), category: None, as_of: "2026-06-01", known_as_of: None, expected_id: Some("user-maya"), expected_related: None },
+        Case { query: "Maya timezone IST", team: None, user: Some("other"), category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "Aurora ingress router", team: Some("it"), user: None, category: None, as_of: "2026-06-01", known_as_of: Some("2026-03-01"), expected_id: Some("svc-gw"), expected_related: Some("svc-hsm") },
+        Case { query: "Aurora ingress router", team: Some("sales"), user: None, category: None, as_of: "2026-06-01", known_as_of: Some("2026-03-01"), expected_id: Some("svc-gw"), expected_related: Some("svc-auth") },
+        Case { query: "Legacy fax line", team: None, user: None, category: None, as_of: "2025-06-01", known_as_of: None, expected_id: Some("retired-fax"), expected_related: None },
+        Case { query: "Legacy fax line", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "PTO bitcoin yacht spaceship", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "Bitcoin reimbursement yacht", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
+        Case { query: "quantum toaster warranty", team: None, user: None, category: None, as_of: "2026-06-01", known_as_of: None, expected_id: None, expected_related: None },
     ];
 
     let mut pos_total = 0usize;
@@ -392,6 +468,7 @@ fn run_eval() -> Result<()> {
     let mut rr_sum = 0.0f64;
     let mut ans_correct = 0usize;
     let mut false_ans = 0usize;
+    let mut hop_ok = true;
 
     for c in &cases {
         let res = s.retrieve_bitemporal(
@@ -422,6 +499,11 @@ fn run_eval() -> Result<()> {
                     }
                     rr_sum += 1.0 / ((rank + 1) as f64);
                 }
+                if let Some(rel) = c.expected_related {
+                    if !res.related.iter().any(|r| r.item.id == rel) {
+                        hop_ok = false;
+                    }
+                }
             }
             None => {
                 neg_total += 1;
@@ -443,6 +525,7 @@ fn run_eval() -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
+            "corpus_facts": s.stats()?.total_items,
             "cases": cases.len(),
             "positive_cases": pos_total,
             "negative_cases": neg_total,
@@ -451,13 +534,18 @@ fn run_eval() -> Result<()> {
             "mrr": (mrr * 1000.0).round() / 1000.0,
             "answerable_accuracy": (answerable_accuracy * 1000.0).round() / 1000.0,
             "false_answerable_rate": (false_answerable_rate * 1000.0).round() / 1000.0,
-            "passed": hit1 == pos_total && false_ans == 0 && ans_correct == cases.len(),
+            "multihop_ok": hop_ok,
+            "passed": hit1 == pos_total && false_ans == 0 && ans_correct == cases.len() && hop_ok,
         }))?
     );
     Ok(())
 }
 
-fn run_mcp(mut store: Ntkg) -> Result<()> {
+fn run_mcp(
+    mut store: Ntkg,
+    lock_team: Option<String>,
+    lock_user: Option<String>,
+) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -474,11 +562,11 @@ fn run_mcp(mut store: Ntkg) -> Result<()> {
                 continue;
             }
         };
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        if method == "notifications/initialized" {
+        // JSON-RPC 2.0: notifications have no "id" member and must never receive a response.
+        let Some(id) = req.get("id").cloned() else {
             continue;
-        }
+        };
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let resp = match method {
             "initialize" => json!({
                 "jsonrpc": "2.0",
@@ -489,6 +577,11 @@ fn run_mcp(mut store: Ntkg) -> Result<()> {
                     "serverInfo": { "name": "ntkg", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
+            }),
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -497,7 +590,20 @@ fn run_mcp(mut store: Ntkg) -> Result<()> {
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+                // Enforce server-bound scopes when --lock-team / --lock-user are configured.
+                if let Some(obj) = args.as_object_mut() {
+                    if let Some(ref lt) = lock_team {
+                        if matches!(name, "ntkg_retrieve" | "ntkg_check_answerable") {
+                            obj.insert("team".into(), json!(lt));
+                        }
+                    }
+                    if let Some(ref lu) = lock_user {
+                        if matches!(name, "ntkg_retrieve" | "ntkg_check_answerable") {
+                            obj.insert("user".into(), json!(lu));
+                        }
+                    }
+                }
                 match store.dispatch_tool(name, &args) {
                     Ok(val) => json!({
                         "jsonrpc": "2.0",
@@ -573,6 +679,9 @@ fn run(cli: Cli) -> Result<()> {
                     source_loc,
                     effective_from,
                     recorded_at,
+                    retired_at: None,
+                    retired_recorded_at: None,
+                    replaced_by: None,
                     updated_by,
                 },
                 conflict_policy.into(),
@@ -609,6 +718,9 @@ fn run(cli: Cli) -> Result<()> {
                     source_loc,
                     effective_from,
                     recorded_at,
+                    retired_at: None,
+                    retired_recorded_at: None,
+                    replaced_by: None,
                     updated_by,
                 },
             )?;
@@ -659,8 +771,9 @@ fn run(cli: Cli) -> Result<()> {
             doc_id,
             content,
             recorded_at,
+            replace,
         } => {
-            let out = store.add_source(&doc_id, &content, &recorded_at)?;
+            let out = store.add_source_with_replace(&doc_id, &content, &recorded_at, replace)?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Alias {
@@ -677,6 +790,8 @@ fn run(cli: Cli) -> Result<()> {
             to_id,
             effective_from,
             retired_at,
+            recorded_at,
+            retired_recorded_at,
             source_doc_id,
             source_quote,
             qualifiers,
@@ -691,6 +806,8 @@ fn run(cli: Cli) -> Result<()> {
                 to_id,
                 effective_from,
                 retired_at,
+                recorded_at,
+                retired_recorded_at,
                 source_doc_id,
                 source_quote,
                 qualifiers: quals,
@@ -781,7 +898,10 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}", json!({ "ok": true, "exported": count, "file": file }));
             }
         }
-        Cmd::Mcp => run_mcp(store)?,
+        Cmd::Mcp {
+            lock_team,
+            lock_user,
+        } => run_mcp(store, lock_team, lock_user)?,
         Cmd::Manifest | Cmd::Bench { .. } | Cmd::Eval => unreachable!(),
     }
     Ok(())
