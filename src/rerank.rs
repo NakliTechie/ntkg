@@ -206,8 +206,33 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                                let cl: usize = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if req_buf.len() >= pos + 4 + cl {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
                 let body = json!({
                     "data": [
                         { "index": 0, "embedding": [1.0, 0.0] },
@@ -222,6 +247,7 @@ mod tests {
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
         });
 
