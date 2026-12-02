@@ -1,84 +1,100 @@
-# ntkg
+<h1 align="center">ntkg</h1>
 
-Single-file bi-temporal knowledge graph, ontology, and stdio MCP server in Rust over SQLite + FTS5. One 2.9 MB binary, one `.sqlite` file, zero external servers, zero vector database required.
+<p align="center">
+  <strong>ntkg stores bi-temporal facts, typed edges, and SHA-256 source documents in one SQLite file, serving a Rust crate, a CLI, and a stdio MCP server.</strong><br/>
+  It ships as one 2.9 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
+</p>
+
+<p align="center">
+  <img alt="version 0.3.0" src="https://img.shields.io/badge/release-v0.3.0-0f172a?style=flat-square"/>
+  <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
+  <img alt="single binary 2.9 MB" src="https://img.shields.io/badge/binary-2.9%20MB-0f172a?style=flat-square"/>
+  <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
+</p>
+
+<p align="center">
+  <img src="marketing/social.png" alt="ntkg summary card showing a 2.9 MB Rust binary, 0.81 ms p50 query latency at 10K facts, 7.78 ms at 100K facts, and 14 stdio MCP tools over SQLite and FTS5"/>
+</p>
 
 ## Install
 
-```sh
-git clone https://github.com/NakliTechie/ntkg && cd ntkg
-cargo build --release
-./target/release/ntkg --help
-```
+| Method | Command |
+|---|---|
+| Source build | `git clone https://github.com/NakliTechie/ntkg && cd ntkg && cargo build --release` |
+| Rust crate | `ntkg = { git = "https://github.com/NakliTechie/ntkg" }` |
+| Optional embeddings | `ntkg = { git = "https://github.com/NakliTechie/ntkg", features = ["http-adapters"] }` |
 
-Add as a Rust crate dependency (embedded, zero async runtime; enable `http-adapters` for optional `/v1/embeddings` reranking):
-
-```toml
-ntkg = { git = "https://github.com/NakliTechie/ntkg" }
-# Optional Tier-3 semantic reranker (OpenAI-compatible /v1/embeddings or local EmbeddingGemma):
-# ntkg = { git = "https://github.com/NakliTechie/ntkg", features = ["http-adapters"] }
-```
-
-## Quickstart
+Run `ntkg` against any `.sqlite` path; it creates the schema automatically, writes facts with valid and transaction dates, and serves the same 14 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp`, or run your first write and bi-temporal query from the terminal:
 
 ```sh
-# 1. Insert facts with value-level provenance and a scoped alias
 ntkg --db office.sqlite alias --alias pto --canonical "annual leave" --scope company
-ntkg --db office.sqlite insert --id hr-leave-2025 --scope company --category hr \
-  --subject-key annual_leave_days --title "Annual leave (2025)" \
-  --body "Full-time staff get 18 days annual leave." \
-  --source-doc-id handbook-2025 --source-loc "page:4" --effective-from 2025-01-01
-
-# 2. Retroactive bi-temporal update (effective Apr 1, recorded Apr 5)
-ntkg --db office.sqlite insert --id hr-leave-2026 --scope company --category hr \
-  --subject-key annual_leave_days --title "Annual leave (2026)" \
-  --body "Full-time staff get 24 days annual leave." \
-  --effective-from 2026-04-01 --recorded-at 2026-04-05 --conflict-policy auto-supersede
-
-# 3. Query as of valid time AND transaction time
-ntkg --db office.sqlite retrieve "How many PTO days?" --as-of 2026-04-15 --known-as-of 2026-04-02 --context-only
-ntkg --db office.sqlite retrieve "How many PTO days?" --as-of 2026-04-15 --known-as-of 2026-04-06 --context-only
-
-# 4. Inspect store health, version history, contradictions, or LLM-free answerability
-ntkg --db office.sqlite stats
-ntkg --db office.sqlite history --key annual_leave_days
-ntkg --db office.sqlite conflicts
-ntkg --db office.sqlite check-answerable "Can I be reimbursed in Bitcoin?" --as-of 2026-06-01
-
-# 5. Bulk JSONL import/export, retrieval eval, or stdio MCP server (14 tools from one canonical manifest)
-ntkg --db office.sqlite export --file backup.jsonl
-ntkg eval
-ntkg --db office.sqlite mcp
+ntkg --db office.sqlite insert --id hr-2025 --scope company --category hr --subject-key annual_leave \
+  --title "Annual leave (2025)" --body "Full-time staff get 18 days annual leave." --effective-from 2025-01-01
+ntkg --db office.sqlite retrieve "How many PTO days?" --as-of 2026-04-15 --context-only
 ```
+
+It requires no config file, no background daemon, and no API key. To try it with zero files on disk, run `ntkg eval` or `ntkg bench --facts 10000 --queries 200`.
 
 ## Why
 
-- **One `.sqlite` file, zero daemons:** No Neo4j, Memgraph, FalkorDB, Kuzu, Docker, Python, or Node runtime.
-- **Full bi-temporal history:** Tracks valid time (`effective_from`/`retired_at`) and transaction time (`recorded_at`/`retired_recorded_at`), supporting `as_of`, `known_as_of`, `history`, `retire`, and bounded `diff(since, until)`.
-- **Deterministic contradiction review:** Optional `subject_key` enforces `reject`, `warn`, or `auto_supersede` per `(scope, category, subject_key)` and feeds `ntkg conflicts` with zero LLM calls.
-- **Multi-tenant ACLs at every hop:** `company`, `dept:<team>`, and `user:<id>` scopes are enforced across FTS5, alias lookup, and cycle-safe 1–3 hop SQLite `WITH RECURSIVE` edge traversal.
-- **Agent-ready by design:** Single perception act (`stats`), bounded outputs, verifiable SHA-256 source provenance (`ntkg source` + quote verification on facts and edges), edge qualifiers, optimistic concurrency (`--expected-active-id`), structured error codes with remedies and CLI exit codes, and a CI-tested 14-tool manifest parity lint.
-- **Removable AI:** LLM-free `check_answerable` + `missing_terms`, write-time control-token sanitization, and an optional feature-gated `OpenAiEmbeddingReranker` (`--features http-adapters`) that fails safe to BM25.
+Your agents forget when a policy took effect, overwrite history instead of retiring it, leak one team's notes to another, and cite quotes that never appeared in the source document.
 
-## Comparison
+`ntkg` is a deterministic SQLite + FTS5 knowledge graph built for local-first apps and coding or office agents. It tracks valid time and transaction time on every fact, enforces multi-tenant scopes across every graph hop, and verifies quotes against stored SHA-256 source text without calling a language model. Callers supply structured facts rather than raw prose; optional embedding reranking lives behind `--features http-adapters` and falls back to BM25 on error.
 
-| Dimension | `ntkg` (Rust + SQLite) | `hydra-db/selfgraph` (Python/TS) |
-|---|---|---|
-| Runtime & storage | Single 2.9 MB binary + one `.sqlite` file | Python 3.10+ / Node 20+ + Kuzu or graph DB server |
-| Temporal model | Bi-temporal (`as_of`, `known_as_of`, `history`, `diff`) | Bi-temporal (`as_of`, `diff`) |
-| Multi-tenant ACLs | Built-in (`company` / `dept:` / `user:`) at every hop | Not built in |
-| Graph traversal | Cycle-safe 1–3 hop SQLite `WITH RECURSIVE` CTE | BFS / PageRank over graph DB |
-| LLM / vector deps | Zero in core (optional `--features http-adapters`) | Optional LLM + embeddings (`max` tier) |
-| Interfaces | Rust crate, CLI, stdio MCP (14 tools, parity-linted) | Python/TS SDK, CLI, MCP |
+## Results
 
-## Benchmark
+![100K-fact query p50 drops from 149.11 ms to 7.78 ms on Apple Silicon after switching to external-content FTS5, prepared-statement caching, and two-phase top-K ranking](marketing/benchmark.svg)
 
-Measured on Apple Silicon (release build, external-content FTS5 + `prepare_cached` + two-phase top-K ranking, 200 scoped bi-temporal queries with 2-hop recursive CTE + `check_answerable`, temp SQLite DB deleted on exit). Reproduce with `ntkg bench`:
+*100K-fact scoped bi-temporal query p50 drops from 149.11 ms to 7.78 ms (and 10K-fact p50 drops from 13.37 ms to 0.81 ms) on Apple Silicon.*
 
-| Scale | Ingest time | Ingest rate | DB size | Query p50 | Query p95 | Query p99 |
-|---:|---:|---:|---:|---:|---:|---:|
-| 10,000 facts | 38.5 ms | 259,450 facts/s | 3.65 MB | 0.81 ms | 4.38 ms | 4.47 ms |
-| 100,000 facts | 472.5 ms | 211,640 facts/s | 37.75 MB | 7.78 ms | 45.67 ms | 46.56 ms |
+Reproduce with `ntkg bench --facts 10000 --queries 200 && ntkg bench --facts 100000 --queries 200`; raw measurements live in [marketing/bench-results.json](marketing/bench-results.json).
 
-## License & Credits
+## Query across valid time and transaction time
 
-Apache-2.0. Clean-room Rust implementation inspired by [hydra-db/selfgraph](https://github.com/hydra-db/selfgraph) (see `NOTICE`).
+When HR updates a policy on April 5 retroactive to April 1, insert the replacement with `--effective-from 2026-04-01 --recorded-at 2026-04-05 --conflict-policy auto-supersede`. Pass `--expected-active-id hr-2025` so two concurrent agents cannot overwrite each other's update.
+
+Query `--as-of 2026-04-15 --known-as-of 2026-04-02` to reconstruct what the organization believed before the update was recorded, or `--known-as-of 2026-04-06` to read the updated rule. Run `ntkg history --key annual_leave` to inspect the full version chain and `ntkg diff --since 2026-04-01 --until 2026-04-10` to audit changes.
+
+## Verify quotes and isolate tenants
+
+Register a verbatim document with `ntkg source --doc-id handbook --content "..." --recorded-at 2026-01-01`. Every subsequent fact or edge referencing `--source-doc-id handbook --source-quote "..."` is checked verbatim against that stored text and rejected with exit code `2` (`quote_mismatch`) if the quote does not exist.
+
+Tag facts and aliases with `company`, `dept:<team>`, or `user:<id>`. Retrieval enforces caller scopes on FTS5 matches, punctuation-preserving alias expansion, and 1–3 hop `WITH RECURSIVE` traversals so an unauthorized intermediate node never bridges to downstream facts.
+
+## Commands
+
+```sh
+ntkg insert            # insert a fact with conflict policy, CAS guard, and provenance
+ntkg supersede         # atomically retire one fact and insert its replacement
+ntkg retire            # retire an active fact without inserting a replacement
+ntkg get               # fetch one fact with its incoming and outgoing edges
+ntkg history           # list bounded bi-temporal versions for a subject_key or id
+ntkg list              # paginate facts filtered by scope, category, and retirement
+ntkg conflicts         # list active facts sharing (scope, category, subject_key)
+ntkg source            # register a verbatim SHA-256 source document for quote checks
+ntkg alias             # register a scoped synonym (supports punctuation and non-Latin)
+ntkg edge              # add a temporal directed edge with optional provenance/qualifiers
+ntkg retrieve          # run scoped bi-temporal retrieval with multi-hop edge walk
+ntkg check-answerable  # run LLM-free answerability check returning missing_terms
+ntkg diff              # list bounded additions and retirements in a transaction window
+ntkg stats             # print counts, open conflicts, scopes, categories, latest date
+ntkg import | export   # atomically import or export JSONL items, aliases, and edges
+ntkg bench | eval      # run 10K/100K latency benchmark or 12-case retrieval quality eval
+ntkg mcp | manifest    # serve 14 tools over stdio JSON-RPC 2.0 or print canonical schema
+```
+
+All 14 operational commands are exposed identically over stdio MCP (`ntkg mcp`) from one canonical manifest (`ntkg manifest`).
+
+## Verify it yourself
+
+```sh
+cargo test --all-features
+cargo clippy --all-targets --all-features -- -D warnings
+cargo run --release -- eval
+```
+
+The gate refuses malformed dates, invalid scopes, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, and any drift between the CLI, `manifest()`, and MCP `dispatch_tool()`. All 146 unit, integration, edge-case, and parity tests pass alongside a 12-case `ntkg eval` score of `1.0` Hit@1, `1.0` MRR, and `0.0` false-answerable rate.
+
+## License
+
+Apache-2.0. [NOTICE](NOTICE) · [bench-results.json](marketing/bench-results.json)
