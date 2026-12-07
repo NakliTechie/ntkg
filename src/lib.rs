@@ -197,7 +197,8 @@ fn tokenize(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
         let w = raw.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-        if w.len() < 2 || stop.contains(w.as_str()) {
+        let is_digit_tok = !w.is_empty() && w.chars().all(|c| c.is_ascii_digit());
+        if (w.len() < 2 && !is_digit_tok) || stop.contains(w.as_str()) {
             continue;
         }
         if seen.insert(w.clone()) {
@@ -462,11 +463,15 @@ impl Ntkg {
                     content_rowid='rowid',
                     tokenize = 'porter unicode61'
                 );
-                INSERT INTO memory_fts(memory_fts, rank) VALUES('rank', 'bm25(4.0, 1.0, 2.0)');
                 INSERT INTO memory_fts(memory_fts) VALUES('rebuild');
                 ",
             )?;
         }
+        // Always apply current BM25 column weights (title=10.0, body=1.0, category=2.0).
+        self.conn.execute(
+            "INSERT INTO memory_fts(memory_fts, rank) VALUES('rank', 'bm25(10.0, 1.0, 2.0)')",
+            [],
+        )?;
 
         Ok(())
     }
@@ -1473,81 +1478,43 @@ impl Ntkg {
             return Ok(empty_result(fts_terms, Vec::new(), expanded_aliases, &as_of));
         }
 
-        let fts_query = fts_terms
+        let quoted_terms: Vec<String> = fts_terms
             .iter()
             .map(|t| format!("\"{}\"", t.replace('"', "")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-
-        // Exact two-phase top-K FTS5 query:
-        // Phase 1 joins only the top `candidate_cap` BM25 rows; since `rank` depends only on
-        // `memory_fts`, if `limit` rows pass the ACL/bi-temporal/category filter they are
-        // guaranteed to be the exact global top-`limit`. Otherwise Phase 2 falls back to full scan.
-        let candidate_cap = (limit * 16).max(64) as i64;
-        let mut fast_stmt = self.conn.prepare_cached(
-            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
-                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                    f.score
-               FROM (
-                   SELECT rowid, rank AS score
-                     FROM memory_fts
-                    WHERE memory_fts MATCH ?1
-                    ORDER BY rank
-                    LIMIT ?7
-               ) f
-               CROSS JOIN memory_items m ON m.rowid = f.rowid
-              WHERE (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
-                AND (?8 IS NULL OR m.category = ?8)
-                AND m.recorded_at <= ?5
-                AND m.effective_from <= ?4
-                AND (
-                    m.retired_at IS NULL
-                    OR m.retired_at > ?4
-                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
-                )
-              ORDER BY f.score ASC
-              LIMIT ?6",
-        )?;
+            .collect();
+        let fts_or_query = quoted_terms.join(" OR ");
+        let fts_and_query = if expanded_aliases.is_empty() && quoted_terms.len() > 1 {
+            Some(quoted_terms.join(" "))
+        } else {
+            None
+        };
 
         let mut hits = Vec::new();
         let mut hit_ids = HashSet::new();
-        for row in fast_stmt.query_map(
-            params![
-                fts_query,
-                dept_scope,
-                user_scope,
-                as_of,
-                known,
-                limit as i64,
-                candidate_cap,
-                cat_filter
-            ],
-            |r| {
-                Ok(RetrievalHit {
-                    item: row_to_item(r)?,
-                    bm25: r.get(15)?,
-                })
-            },
-        )? {
-            let h = row?;
-            hit_ids.insert(h.item.id.clone());
-            hits.push(h);
-        }
 
-        if hits.len() < limit {
-            hits.clear();
-            hit_ids.clear();
-            let mut full_stmt = self.conn.prepare_cached(
+        // Exact two-phase top-K FTS5 search helper:
+        // Phase 1 joins only the top `candidate_cap` BM25 rows; if fewer than `need` rows survive
+        // ACL/bi-temporal/category filters, Phase 2 runs the full filtered scan.
+        let run_fts = |match_expr: &str, need: usize, out_hits: &mut Vec<RetrievalHit>, out_ids: &mut HashSet<String>| -> Result<()> {
+            if need == 0 {
+                return Ok(());
+            }
+            let candidate_cap = ((need + out_ids.len()) * 16).max(64) as i64;
+            let mut fast_stmt = self.conn.prepare_cached(
                 "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                         m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                         m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                        memory_fts.rank AS score
-                   FROM memory_fts
-                   CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
-                  WHERE memory_fts MATCH ?1
-                    AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
-                    AND (?7 IS NULL OR m.category = ?7)
+                        f.score
+                   FROM (
+                       SELECT rowid, rank AS score
+                         FROM memory_fts
+                        WHERE memory_fts MATCH ?1
+                        ORDER BY rank
+                        LIMIT ?7
+                   ) f
+                   CROSS JOIN memory_items m ON m.rowid = f.rowid
+                  WHERE (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                    AND (?8 IS NULL OR m.category = ?8)
                     AND m.recorded_at <= ?5
                     AND m.effective_from <= ?4
                     AND (
@@ -1555,17 +1522,20 @@ impl Ntkg {
                         OR m.retired_at > ?4
                         OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
                     )
-                  ORDER BY memory_fts.rank
+                  ORDER BY f.score ASC
                   LIMIT ?6",
             )?;
-            for row in full_stmt.query_map(
+
+            let mut local_hits = Vec::new();
+            for row in fast_stmt.query_map(
                 params![
-                    fts_query,
+                    match_expr,
                     dept_scope,
                     user_scope,
                     as_of,
                     known,
-                    limit as i64,
+                    (need + out_ids.len()) as i64,
+                    candidate_cap,
                     cat_filter
                 ],
                 |r| {
@@ -1576,9 +1546,71 @@ impl Ntkg {
                 },
             )? {
                 let h = row?;
-                hit_ids.insert(h.item.id.clone());
-                hits.push(h);
+                if !out_ids.contains(&h.item.id) {
+                    local_hits.push(h);
+                }
             }
+
+            if local_hits.len() < need {
+                local_hits.clear();
+                let mut full_stmt = self.conn.prepare_cached(
+                    "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                            m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                            m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                            memory_fts.rank AS score
+                       FROM memory_fts
+                       CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
+                      WHERE memory_fts MATCH ?1
+                        AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                        AND (?7 IS NULL OR m.category = ?7)
+                        AND m.recorded_at <= ?5
+                        AND m.effective_from <= ?4
+                        AND (
+                            m.retired_at IS NULL
+                            OR m.retired_at > ?4
+                            OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                        )
+                      ORDER BY memory_fts.rank
+                      LIMIT ?6",
+                )?;
+                for row in full_stmt.query_map(
+                    params![
+                        match_expr,
+                        dept_scope,
+                        user_scope,
+                        as_of,
+                        known,
+                        (need + out_ids.len()) as i64,
+                        cat_filter
+                    ],
+                    |r| {
+                        Ok(RetrievalHit {
+                            item: row_to_item(r)?,
+                            bm25: r.get(15)?,
+                        })
+                    },
+                )? {
+                    let h = row?;
+                    if !out_ids.contains(&h.item.id) {
+                        local_hits.push(h);
+                    }
+                }
+            }
+
+            for h in local_hits.into_iter().take(need) {
+                if out_ids.insert(h.item.id.clone()) {
+                    out_hits.push(h);
+                }
+            }
+            Ok(())
+        };
+
+        // AND-first ranking: prefer documents matching all query terms before falling back to OR.
+        if let Some(ref and_q) = fts_and_query {
+            run_fts(and_q, limit, &mut hits, &mut hit_ids)?;
+        }
+        if hits.len() < limit {
+            run_fts(&fts_or_query, limit - hits.len(), &mut hits, &mut hit_ids)?;
         }
 
         if hits.is_empty() {

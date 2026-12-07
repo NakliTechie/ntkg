@@ -1308,3 +1308,26 @@ fn e87_concurrent_cas_writers_serialize_cleanly_with_busy_timeout() {
     assert_eq!(ok_count, 1);
     assert_eq!(conflict_count, 1);
 }
+
+#[test]
+fn e88_numeric_version_tokens_distinguish_http2_from_http3() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("rfc9113", "company", "std", None, "HTTP/2", "HTTP version 2 framing", "2022-06-01")).unwrap();
+    s.insert(&item("rfc9114", "company", "std", None, "HTTP/3", "HTTP version 3 over QUIC", "2022-06-01")).unwrap();
+
+    let r2 = s.retrieve("HTTP/2", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert_eq!(r2.hits[0].item.id, "rfc9113");
+
+    let r3 = s.retrieve("HTTP/3", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert_eq!(r3.hits[0].item.id, "rfc9114");
+}
+
+#[test]
+fn e89_and_first_ranking_prefers_all_term_match_over_partial() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("partial", "company", "std", None, "WebSocket", "WebSocket WebSocket WebSocket", "2026-01-01")).unwrap();
+    s.insert(&item("exact", "company", "std", None, "The WebSocket Protocol", "Long detailed specification for the WebSocket protocol covering framing, masking, extensions, and closing handshakes.", "2026-01-01")).unwrap();
+
+    let r = s.retrieve("WebSocket Protocol", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert_eq!(r.hits[0].item.id, "exact");
+}
