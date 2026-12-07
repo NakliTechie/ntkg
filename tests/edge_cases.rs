@@ -1777,3 +1777,108 @@ fn e101_cli_init_hooks_outputs_valid_json_for_all_clients() {
         assert!(v["files"].is_object());
     }
 }
+
+#[test]
+fn e102_hybrid_i8_embeddings_paraphrase_recall_bitemporal_and_scope_isolation() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item(
+        "exp-active",
+        "company",
+        "finance",
+        None,
+        "Expense Audit Threshold",
+        "Receipts must be submitted within 30 calendar days.",
+        "2026-01-01",
+    ))
+    .unwrap();
+    s.insert(&item(
+        "exp-retired",
+        "company",
+        "finance",
+        None,
+        "Legacy Expense Rule",
+        "Old 7-day receipt window.",
+        "2025-01-01",
+    ))
+    .unwrap();
+    s.retire("exp-retired", "2025-12-31", None).unwrap();
+    s.insert(&item(
+        "exp-secret",
+        "dept:exec",
+        "finance",
+        None,
+        "Executive Expense Cap",
+        "Board travel stipend.",
+        "2026-01-01",
+    ))
+    .unwrap();
+
+    // Store i8-quantized unit vectors inside the same SQLite file
+    s.set_embedding("exp-active", "mock-embed", &[0.95, 0.30, 0.05, 0.0])
+        .unwrap();
+    s.set_embedding("exp-retired", "mock-embed", &[1.0, 0.0, 0.0, 0.0])
+        .unwrap();
+    s.set_embedding("exp-secret", "mock-embed", &[0.99, 0.10, 0.0, 0.0])
+        .unwrap();
+
+    // Pure paraphrase query with zero lexical overlap against "Expense Audit Threshold"
+    let q_vec = [0.96f32, 0.28, 0.04, 0.0];
+    let res = s
+        .retrieve_hybrid(
+            "filing paper bills deadline",
+            Some(&q_vec),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+
+    assert!(res.answerable);
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].item.id, "exp-active");
+    // Retired and dept:exec items must never leak through vector search
+    assert!(!res.hits.iter().any(|h| h.item.id == "exp-retired"));
+    assert!(!res.hits.iter().any(|h| h.item.id == "exp-secret"));
+}
+
+#[test]
+fn e103_hybrid_offline_fallback_and_rrf_fusion() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("a", "company", "ops", None, "Backup Window", "Nightly snapshot at 02:00 UTC.", "2026-01-01")).unwrap();
+    s.insert(&item("b", "company", "ops", None, "Backup Window", "Weekly archive at 04:00 UTC.", "2026-01-01")).unwrap();
+    s.set_embedding("a", "mock", &[0.1, 0.9, 0.0, 0.0]).unwrap();
+    s.set_embedding("b", "mock", &[0.95, 0.1, 0.0, 0.0]).unwrap();
+
+    // Offline (None embedding) falls back cleanly to deterministic BM25
+    let offline = s
+        .retrieve_hybrid(
+            "nightly snapshot",
+            None,
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(offline.hits[0].item.id, "a");
+
+    // With query embedding close to `b`, RRF promotes `b` to #1 on the tied query "Backup Window"
+    let hybrid = s
+        .retrieve_hybrid(
+            "Backup Window",
+            Some(&[0.96, 0.08, 0.0, 0.0]),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(hybrid.hits[0].item.id, "b");
+}

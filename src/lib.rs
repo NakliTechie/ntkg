@@ -368,6 +368,14 @@ impl Ntkg {
                 recorded_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS memory_embeddings (
+                item_id TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                scale REAL NOT NULL,
+                vec BLOB NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS memory_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 from_id TEXT NOT NULL,
@@ -2076,6 +2084,265 @@ impl Ntkg {
             related,
             prompt_context,
         })
+    }
+
+    /// Store a symmetric `i8`-quantized embedding vector for `item_id` inside the same SQLite file.
+    pub fn set_embedding(&self, item_id: &str, model: &str, vector: &[f32]) -> Result<()> {
+        let item_id = sanitize_id(item_id, "item_id")?;
+        let model = sanitize(model, "model")?;
+        if vector.is_empty() {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "embedding vector cannot be empty",
+                "Provide a non-empty float vector.",
+            )
+            .into());
+        }
+        let norm = vector.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+        let norm_f = if norm > 0.0 { norm as f32 } else { 1.0 };
+        let unit: Vec<f32> = vector.iter().map(|x| x / norm_f).collect();
+        let max_abs = unit
+            .iter()
+            .map(|x| x.abs())
+            .fold(0.0f32, f32::max)
+            .max(1e-8);
+        let scale = max_abs / 127.0;
+        let qvec: Vec<u8> = unit
+            .iter()
+            .map(|x| ((x / scale).round().clamp(-127.0, 127.0) as i8) as u8)
+            .collect();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![item_id, model, vector.len() as i64, scale as f64, qvec],
+        )?;
+        Ok(())
+    }
+
+    /// Return `(id, title, body)` for active items that do not yet have an embedding for `model`.
+    pub fn list_unembedded_active(&self, model: &str) -> Result<Vec<(String, String, String)>> {
+        let model = sanitize(model, "model")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.title, m.body
+               FROM memory_items m
+               LEFT JOIN memory_embeddings e ON e.item_id = m.id AND e.model = ?1
+              WHERE m.retired_at IS NULL AND e.item_id IS NULL
+              ORDER BY m.seq",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![model], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Single-file hybrid bi-temporal retrieval combining BM25 FTS5 + `i8`-quantized cosine search
+    /// via Reciprocal Rank Fusion (RRF). When `query_embedding` is `None`, runs pure deterministic BM25.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retrieve_hybrid(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        caller: CallerContext<'_>,
+        as_of: &str,
+        known_as_of: Option<&str>,
+        max_hops: usize,
+        limit: usize,
+        opts: RetrieveOptions,
+    ) -> Result<RetrievalResult> {
+        let Some(qvec) = query_embedding else {
+            return self.retrieve_with_options(
+                query,
+                caller,
+                as_of,
+                known_as_of,
+                max_hops,
+                limit,
+                None,
+                opts,
+            );
+        };
+        if qvec.is_empty() {
+            return self.retrieve_with_options(
+                query,
+                caller,
+                as_of,
+                known_as_of,
+                max_hops,
+                limit,
+                None,
+                opts,
+            );
+        }
+
+        let as_of_v = validate_date(as_of, "as_of")?;
+        let known = match known_as_of {
+            Some(k) => validate_date(k, "known_as_of")?,
+            None => "9999-12-31".to_string(),
+        };
+        let dept_scope = caller
+            .team
+            .map(|t| format!("dept:{}", t.trim().to_lowercase()))
+            .unwrap_or_default();
+        let user_scope = caller
+            .user
+            .map(|u| format!("user:{}", u.trim().to_lowercase()))
+            .unwrap_or_default();
+        let cat_filter: Option<String> = match caller.category {
+            Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
+            None => None,
+        };
+        let limit = limit.clamp(1, 50);
+
+        // 1. Run standard BM25 retrieval (always full detail first so RRF can inspect before trimming).
+        let base_opts = RetrieveOptions {
+            detail: DetailLevel::Full,
+            track_access: false,
+            boost_salience: opts.boost_salience,
+        };
+        let mut res = self.retrieve_with_options(
+            query,
+            caller.clone(),
+            &as_of_v,
+            known_as_of,
+            max_hops,
+            limit,
+            None,
+            base_opts,
+        )?;
+
+        // 2. Scan bi-temporally valid, scope-allowed items with stored embeddings of matching dim.
+        let q_norm = qvec.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
+        if q_norm <= 0.0 {
+            return Ok(res);
+        }
+        let dim = qvec.len() as i64;
+        let mut vec_stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                    e.scale, e.vec
+               FROM memory_embeddings e
+               JOIN memory_items m ON m.id = e.item_id
+              WHERE e.dim = ?1
+                AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                AND (?7 IS NULL OR m.category = ?7)
+                AND m.recorded_at <= ?5
+                AND m.effective_from <= ?4
+                AND (
+                    m.retired_at IS NULL
+                    OR m.retired_at > ?4
+                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                )",
+        )?;
+
+        let mut vec_scored: Vec<(f64, MemoryItem)> = Vec::new();
+        for row in vec_stmt.query_map(
+            params![dim, dept_scope, user_scope, as_of_v, known, 0i64, cat_filter],
+            |r| {
+                let item = row_to_item(r)?;
+                let scale: f64 = r.get(15)?;
+                let blob: Vec<u8> = r.get(16)?;
+                Ok((item, scale, blob))
+            },
+        )? {
+            let (item, scale, blob) = row?;
+            if blob.len() != qvec.len() {
+                continue;
+            }
+            let dot: f64 = qvec
+                .iter()
+                .zip(blob.iter())
+                .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
+                .sum();
+            let cos = dot / q_norm;
+            if cos > 0.25 {
+                vec_scored.push((cos, item));
+            }
+        }
+
+        if vec_scored.is_empty() {
+            if opts.detail == DetailLevel::Summary {
+                for h in &mut res.hits {
+                    h.item.body.clear();
+                    h.item.source_quote = None;
+                }
+                for rh in &mut res.related {
+                    rh.item.body.clear();
+                    rh.item.source_quote = None;
+                }
+                res.prompt_context = format_prompt_context(
+                    &res.hits,
+                    &res.related,
+                    &res.missing_terms,
+                    &as_of_v,
+                    opts.detail,
+                );
+            }
+            return Ok(res);
+        }
+
+        vec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        vec_scored.truncate(limit * 2);
+
+        // 3. Reciprocal Rank Fusion (RRF, k = 60) across BM25 hits and vector hits.
+        let mut rrf_scores: HashMap<String, f64> = HashMap::new();
+        let mut items_by_id: HashMap<String, MemoryItem> = HashMap::new();
+        for (rank, h) in res.hits.iter().enumerate() {
+            *rrf_scores.entry(h.item.id.clone()).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+            items_by_id.insert(h.item.id.clone(), h.item.clone());
+        }
+        for (rank, (_cos, item)) in vec_scored.into_iter().enumerate() {
+            *rrf_scores.entry(item.id.clone()).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+            items_by_id.entry(item.id.clone()).or_insert(item);
+        }
+
+        let mut fused: Vec<RetrievalHit> = rrf_scores
+            .into_iter()
+            .filter_map(|(id, rrf)| {
+                items_by_id.remove(&id).map(|item| RetrievalHit {
+                    item,
+                    bm25: -rrf, // keep convention: more negative = higher rank
+                })
+            })
+            .collect();
+        fused.sort_by(|a, b| a.bm25.partial_cmp(&b.bm25).unwrap_or(std::cmp::Ordering::Equal));
+        fused.truncate(limit);
+
+        if opts.track_access {
+            let mut upd = self.conn.prepare_cached(
+                "UPDATE memory_items
+                    SET access_count = access_count + 1, last_accessed_at = ?1
+                  WHERE id = ?2",
+            )?;
+            for h in &fused {
+                upd.execute(params![as_of_v, &h.item.id])?;
+            }
+        }
+
+        if opts.detail == DetailLevel::Summary {
+            for h in &mut fused {
+                h.item.body.clear();
+                h.item.source_quote = None;
+            }
+            for rh in &mut res.related {
+                rh.item.body.clear();
+                rh.item.source_quote = None;
+            }
+        }
+
+        res.answerable = !fused.is_empty();
+        res.hits = fused;
+        res.prompt_context = format_prompt_context(
+            &res.hits,
+            &res.related,
+            &res.missing_terms,
+            &as_of_v,
+            opts.detail,
+        );
+        Ok(res)
     }
 
     /// Dispatch any manifest tool call by name + JSON arguments (used by MCP and programmatic callers).

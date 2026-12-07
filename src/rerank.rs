@@ -51,6 +51,18 @@ impl OpenAiEmbeddingReranker {
         self
     }
 
+    /// Fetch `f32` embedding vectors for `inputs` from any OpenAI-compatible `/v1/embeddings`
+    /// endpoint (including local `llama-server --embedding` or Ollama). Returns `None` on network
+    /// or protocol error so callers can fail safe to deterministic BM25.
+    pub fn embed_f32(&self, inputs: &[String]) -> Option<Vec<Vec<f32>>> {
+        let vecs = self.fetch_embeddings(inputs)?;
+        Some(
+            vecs.into_iter()
+                .map(|v| v.into_iter().map(|x| x as f32).collect())
+                .collect(),
+        )
+    }
+
     fn fetch_embeddings(&self, inputs: &[String]) -> Option<Vec<Vec<f64>>> {
         let agent = ureq::AgentBuilder::new().timeout(self.timeout).build();
         let mut req = agent

@@ -222,6 +222,13 @@ enum Cmd {
         /// Directory of Markdown notes to sync incrementally on session end.
         #[arg(long, default_value = "docs")] notes_dir: String,
     },
+    /// Populate local single-file embeddings from an OpenAI-compatible /v1/embeddings endpoint (e.g. Ollama or llama-server).
+    Embed {
+        #[arg(long, default_value = "http://127.0.0.1:11434/v1/embeddings")] endpoint: String,
+        #[arg(long, default_value = "nomic-embed-text")] model: String,
+        #[arg(long)] api_key: Option<String>,
+        #[arg(long, default_value_t = 32)] batch_size: usize,
+    },
     /// Print canonical JSON tool manifest.
     Manifest,
     /// Run a reproducible ingest + query benchmark (deletes temp DB on exit).
@@ -1055,6 +1062,51 @@ fn run(cli: Cli) -> Result<()> {
                 changed_only,
             )?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Cmd::Embed {
+            endpoint,
+            model,
+            api_key,
+            batch_size,
+        } => {
+            #[cfg(feature = "http-adapters")]
+            {
+                let mut rr = ntkg::rerank::OpenAiEmbeddingReranker::new(&endpoint, &model);
+                if let Some(k) = api_key {
+                    rr = rr.with_api_key(k);
+                }
+                let pending = store.list_unembedded_active(&model)?;
+                let mut embedded = 0usize;
+                for chunk in pending.chunks(batch_size.max(1)) {
+                    let inputs: Vec<String> = chunk
+                        .iter()
+                        .map(|(_, title, body)| format!("{title}\n{body}"))
+                        .collect();
+                    let Some(vecs) = rr.embed_f32(&inputs) else {
+                        anyhow::bail!(
+                            "embedding endpoint {endpoint} failed or returned invalid data"
+                        );
+                    };
+                    for ((id, _, _), v) in chunk.iter().zip(vecs.iter()) {
+                        store.set_embedding(id, &model, v)?;
+                        embedded += 1;
+                    }
+                }
+                println!(
+                    "{}",
+                    json!({ "ok": true, "model": model, "endpoint": endpoint, "embedded": embedded })
+                );
+            }
+            #[cfg(not(feature = "http-adapters"))]
+            {
+                let _ = (endpoint, model, api_key, batch_size);
+                return Err(ntkg::NtkgError::new(
+                    ntkg::ErrorCode::ValidationError,
+                    "`ntkg embed` requires building with `--features http-adapters`",
+                    "Rebuild with `cargo build --release --features http-adapters` to enable HTTP embeddings.",
+                )
+                .into());
+            }
         }
         Cmd::Mcp {
             lock_team,
