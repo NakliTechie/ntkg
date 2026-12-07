@@ -1,0 +1,15 @@
+{
+  "suite": "longmemeval_temporal_builtin_v1",
+  "cases_total": 18,
+  "positive_cases": 14,
+  "negative_cases": 4,
+  "hit_at_1": 0.9286,
+  "hit_at_3": 1.0,
+  "mrr": 0.9643,
+  "abstention_accuracy": 1.0,
+  "ingest_ms": 1.85,
+  "mcp_p50_ms": 0.242,
+  "mcp_p95_ms": 0.525,
+  "summary_prompt_char_reduction_pct": 27.1,
+  "db_bytes": 106496
+}
