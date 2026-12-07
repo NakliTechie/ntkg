@@ -2,13 +2,13 @@
 
 <p align="center">
   <strong>ntkg stores bi-temporal facts, bi-temporal edges, and SHA-256 source documents in one SQLite file, serving a Rust crate, a CLI, and a stdio MCP server.</strong><br/>
-  It builds from source (Rust 1.88+) into one 2.9 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
+  It builds from source (Rust 1.88+) into one 3.0 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
 </p>
 
 <p align="center">
-  <img alt="version 0.4.0" src="https://img.shields.io/badge/release-v0.4.0-0f172a?style=flat-square"/>
+  <img alt="version 0.5.0" src="https://img.shields.io/badge/release-v0.5.0-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
-  <img alt="single binary 2.9 MB" src="https://img.shields.io/badge/binary-2.9%20MB-0f172a?style=flat-square"/>
+  <img alt="single binary 3.0 MB" src="https://img.shields.io/badge/binary-3.0%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
 </p>
 
@@ -20,6 +20,7 @@
 
 | Method | Command |
 |---|---|
+| Prebuilt binary | Download macOS, Linux, or Windows archives + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NakliTechie/ntkg/releases) |
 | Source build | `git clone https://github.com/NakliTechie/ntkg && cd ntkg && cargo build --release` |
 | Rust crate | `ntkg = { git = "https://github.com/NakliTechie/ntkg" }` |
 | Optional embeddings | `ntkg = { git = "https://github.com/NakliTechie/ntkg", features = ["http-adapters"] }` |
@@ -79,6 +80,7 @@ ntkg check-answerable  # run LLM-free answerability check returning missing_term
 ntkg diff              # list bounded additions and retirements in a transaction window
 ntkg stats             # print counts, open conflicts, scopes, categories, latest date
 ntkg import | export   # losslessly import or export JSONL sources, items, aliases, edges
+ntkg ingest-md <dir>   # deterministically ingest Markdown/Obsidian folders (frontmatter + [[wikilinks]])
 ntkg bench | eval      # run 10K/100K latency benchmark or 20-case retrieval quality eval
 ntkg mcp | manifest    # serve 14 tools over stdio JSON-RPC 2.0 or print canonical schema
 ```
@@ -93,7 +95,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 158 tests (including `VACUUM` + FTS5 integrity and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 168 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 
