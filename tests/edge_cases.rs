@@ -912,7 +912,7 @@ fn e68_cli_manifest_outputs_valid_json_with_14_tools_and_version() {
     assert!(out.status.success());
     let m: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["name"], "ntkg");
-    assert_eq!(m["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(m["tools"].as_array().unwrap().len(), 15);
 }
 
 #[test]
@@ -1503,4 +1503,218 @@ fn e94_cli_ingest_md_end_to_end() {
         .unwrap();
     assert_eq!(r.hits.len(), 1);
     assert_eq!(r.hits[0].item.category, "sales");
+}
+
+#[test]
+fn e95_retrieve_detail_summary_omits_body_and_cuts_prompt_tokens() {
+    let s = Ntkg::open_in_memory().unwrap();
+    let long_body = "Employees receive 22 days of annual leave. ".repeat(20);
+    let mut it = item("leave-1", "company", "hr", None, "Annual Leave", &long_body, "2026-01-01");
+    it.source_quote = Some("Employees receive 22 days".into());
+    s.insert(&it).unwrap();
+
+    let full = s
+        .retrieve_with_options(
+            "annual leave",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            None,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    let summary = s
+        .retrieve_with_options(
+            "annual leave",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            None,
+            ntkg::RetrieveOptions {
+                detail: ntkg::DetailLevel::Summary,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(summary.hits.len(), 1);
+    assert_eq!(summary.hits[0].item.id, "leave-1");
+    assert_eq!(summary.hits[0].item.title, "Annual Leave");
+    assert!(summary.hits[0].item.body.is_empty());
+    assert!(summary.hits[0].item.source_quote.is_none());
+    assert!(summary.prompt_context.len() * 3 < full.prompt_context.len());
+}
+
+#[test]
+fn e96_merge_rewires_edges_adds_alias_and_preserves_history() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("k8s-old", "company", "infra", None, "K8s Cluster", "Legacy duplicate entry", "2026-01-01")).unwrap();
+    s.insert(&item("k8s-canon", "company", "infra", None, "Kubernetes Production", "Canonical production cluster", "2026-01-01")).unwrap();
+    s.insert(&item("app-1", "company", "infra", None, "Billing Service", "Runs on cluster", "2026-01-01")).unwrap();
+    s.insert(&item("vpc-1", "company", "infra", None, "Prod VPC", "Network isolation", "2026-01-01")).unwrap();
+
+    // Incoming edge app-1 -> k8s-old, outgoing edge k8s-old -> vpc-1, plus direct edge k8s-old -> k8s-canon (should not self-loop)
+    s.add_edge(&MemoryEdge {
+        from_id: "app-1".into(),
+        rel_type: "DEPLOYED_ON".into(),
+        to_id: "k8s-old".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-01-01".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    }).unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "k8s-old".into(),
+        rel_type: "IN_VPC".into(),
+        to_id: "vpc-1".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-01-01".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    }).unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "k8s-old".into(),
+        rel_type: "SAME_AS".into(),
+        to_id: "k8s-canon".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-01-01".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    }).unwrap();
+
+    let out = s.merge("k8s-old", "k8s-canon", "2026-03-01", None).unwrap();
+    assert_eq!(out.edges_rewired, 2);
+    assert!(out.alias_added);
+
+    let canon = s.get("k8s-canon").unwrap();
+    assert_eq!(canon.incoming_edges.len(), 1);
+    assert_eq!(canon.incoming_edges[0].from_id, "app-1");
+    assert_eq!(canon.outgoing_edges.len(), 1);
+    assert_eq!(canon.outgoing_edges[0].to_id, "vpc-1");
+
+    let old = s.get("k8s-old").unwrap();
+    assert_eq!(old.item.retired_at.as_deref(), Some("2026-03-01"));
+    assert_eq!(old.item.replaced_by.as_deref(), Some("k8s-canon"));
+
+    // Alias "K8s Cluster" now resolves to "Kubernetes Production" after merge date
+    let r = s.retrieve("K8s Cluster", CallerContext::default(), "2026-04-01", 5).unwrap();
+    assert_eq!(r.hits[0].item.id, "k8s-canon");
+
+    // Bi-temporal history before merge date still sees k8s-old
+    let past = s.retrieve("Legacy duplicate entry", CallerContext::default(), "2026-02-01", 5).unwrap();
+    assert_eq!(past.hits[0].item.id, "k8s-old");
+}
+
+#[test]
+fn e97_merge_rejects_self_merge_missing_or_already_retired() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("a", "company", "ops", None, "Node A", "Alpha", "2026-01-01")).unwrap();
+    s.insert(&item("b", "company", "ops", None, "Node B", "Beta", "2026-01-01")).unwrap();
+    assert_eq!(
+        classify_error(&s.merge("a", "a", "2026-02-01", None).unwrap_err()).code,
+        ErrorCode::ValidationError
+    );
+    assert_eq!(
+        classify_error(&s.merge("missing", "b", "2026-02-01", None).unwrap_err()).code,
+        ErrorCode::NotFound
+    );
+    s.retire("a", "2026-02-01", None).unwrap();
+    assert_eq!(
+        classify_error(&s.merge("a", "b", "2026-03-01", None).unwrap_err()).code,
+        ErrorCode::AlreadyRetired
+    );
+}
+
+#[test]
+fn e98_salience_boost_and_opt_in_access_tracking() {
+    let s = Ntkg::open_in_memory().unwrap();
+    // Both items have identical BM25 match for "deploy checklist"
+    s.insert(&item("d1", "company", "eng", None, "Deploy Checklist", "Standard deploy checklist alpha", "2026-01-01")).unwrap();
+    s.insert(&item("d2", "company", "eng", None, "Deploy Checklist", "Standard deploy checklist beta", "2026-01-01")).unwrap();
+
+    // Access d2 5 times via opt-in track_access
+    for _ in 0..5 {
+        let r = s
+            .retrieve_with_options(
+                "deploy checklist beta",
+                CallerContext::default(),
+                "2026-06-01",
+                None,
+                0,
+                1,
+                None,
+                ntkg::RetrieveOptions {
+                    track_access: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.hits[0].item.id, "d2");
+    }
+
+    // With boost_salience, d2 ranks #1 on the tied query "deploy checklist"
+    let boosted = s
+        .retrieve_with_options(
+            "deploy checklist",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            None,
+            ntkg::RetrieveOptions {
+                boost_salience: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(boosted.hits[0].item.id, "d2");
+}
+
+#[test]
+fn e99_mcp_ntkg_merge_and_retrieve_summary_end_to_end() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("dup", "company", "hr", None, "Holiday List", "Old duplicate text", "2026-01-01")).unwrap();
+    s.insert(&item("main", "company", "hr", None, "Company Holidays", "Full official calendar of company holidays for 2026.", "2026-01-01")).unwrap();
+
+    let merge_res = s
+        .dispatch_tool(
+            "ntkg_merge",
+            &serde_json::json!({
+                "from_id": "dup",
+                "into_id": "main",
+                "merged_at": "2026-02-01"
+            }),
+        )
+        .unwrap();
+    assert_eq!(merge_res["into_id"], "main");
+    assert_eq!(merge_res["alias_added"], true);
+
+    let ret_res = s
+        .dispatch_tool(
+            "ntkg_retrieve",
+            &serde_json::json!({
+                "query": "Holiday List",
+                "as_of": "2026-03-01",
+                "detail": "summary",
+                "track_access": true,
+                "boost_salience": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(ret_res["hits"][0]["item"]["id"], "main");
+    assert_eq!(ret_res["hits"][0]["item"]["body"], "");
 }

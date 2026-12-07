@@ -6,6 +6,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "ntkg_insert",
     "ntkg_supersede",
     "ntkg_retire",
+    "ntkg_merge",
     "ntkg_get",
     "ntkg_history",
     "ntkg_list",
@@ -73,6 +74,21 @@ pub fn manifest() -> Value {
                     "properties": {
                         "id": { "type": "string" },
                         "retired_at": { "type": "string", "description": "Valid time YYYY-MM-DD" },
+                        "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD" }
+                    }
+                }
+            },
+            {
+                "name": "ntkg_merge",
+                "cli": "merge",
+                "description": "Atomically merge duplicate fact from_id into into_id: rewires incoming/outgoing edges, adds an alias, and retires from_id with replaced_by = into_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["from_id", "into_id", "merged_at"],
+                    "properties": {
+                        "from_id": { "type": "string", "description": "Active duplicate fact ID to retire" },
+                        "into_id": { "type": "string", "description": "Active canonical fact ID to keep" },
+                        "merged_at": { "type": "string", "description": "Valid time YYYY-MM-DD" },
                         "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD" }
                     }
                 }
@@ -195,7 +211,10 @@ pub fn manifest() -> Value {
                         "as_of": { "type": "string", "description": "Valid time YYYY-MM-DD" },
                         "known_as_of": { "type": "string", "description": "Transaction time YYYY-MM-DD" },
                         "max_hops": { "type": "integer", "minimum": 0, "maximum": 3 },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                        "detail": { "type": "string", "enum": ["summary", "full"], "description": "Tiered context level: summary omits body and source_quote to save prompt tokens (default: full)" },
+                        "track_access": { "type": "boolean", "description": "Opt-in: increment access_count on returned hits (default: false)" },
+                        "boost_salience": { "type": "boolean", "description": "Opt-in: boost BM25 rank by log(1 + access_count) (default: false)" }
                     }
                 }
             },

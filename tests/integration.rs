@@ -975,7 +975,7 @@ fn t47_mcp_protocol_initialize_tools_list_all_13_tools_and_unknown_method() {
     );
     assert_eq!(resps.len(), 3);
     assert_eq!(resps[0]["result"]["serverInfo"]["name"], "ntkg");
-    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 15);
     assert_eq!(resps[2]["error"]["code"], -32601);
 }
 

@@ -211,6 +211,31 @@ pub struct RetireOutcome {
     pub retired_recorded_at: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeOutcome {
+    pub from_id: String,
+    pub into_id: String,
+    pub merged_at: String,
+    pub recorded_at: String,
+    pub edges_rewired: usize,
+    pub alias_added: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailLevel {
+    Summary,
+    #[default]
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RetrieveOptions {
+    pub detail: DetailLevel,
+    pub track_access: bool,
+    pub boost_salience: bool,
+}
+
 /// Typed JSONL record for lossless bulk import and export.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

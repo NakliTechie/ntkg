@@ -8,7 +8,10 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
-use ntkg::{classify_error, CallerContext, ConflictPolicy, MemoryEdge, NewMemoryItem, Ntkg};
+use ntkg::{
+    classify_error, CallerContext, ConflictPolicy, DetailLevel, MemoryEdge, NewMemoryItem, Ntkg,
+    RetrieveOptions,
+};
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +41,21 @@ impl From<PolicyArg> for ConflictPolicy {
             PolicyArg::Reject => ConflictPolicy::Reject,
             PolicyArg::Warn => ConflictPolicy::Warn,
             PolicyArg::AutoSupersede => ConflictPolicy::AutoSupersede,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DetailArg {
+    Summary,
+    Full,
+}
+
+impl From<DetailArg> for DetailLevel {
+    fn from(d: DetailArg) -> Self {
+        match d {
+            DetailArg::Summary => DetailLevel::Summary,
+            DetailArg::Full => DetailLevel::Full,
         }
     }
 }
@@ -81,6 +99,13 @@ enum Cmd {
     Retire {
         #[arg(long)] id: String,
         #[arg(long)] retired_at: String,
+        #[arg(long)] recorded_at: Option<String>,
+    },
+    /// Atomically merge duplicate active fact `from_id` into canonical active fact `into_id`.
+    Merge {
+        #[arg(long)] from_id: String,
+        #[arg(long)] into_id: String,
+        #[arg(long)] merged_at: String,
         #[arg(long)] recorded_at: Option<String>,
     },
     /// Fetch a single fact by ID along with its edges.
@@ -142,6 +167,9 @@ enum Cmd {
         #[arg(long)] known_as_of: Option<String>,
         #[arg(long, default_value_t = 2)] max_hops: usize,
         #[arg(long, default_value_t = 5)] limit: usize,
+        #[arg(long, value_enum, default_value_t = DetailArg::Full)] detail: DetailArg,
+        #[arg(long)] track_access: bool,
+        #[arg(long)] boost_salience: bool,
         #[arg(long)] context_only: bool,
     },
     /// LLM-free answerability check.
@@ -743,6 +771,15 @@ fn run(cli: Cli) -> Result<()> {
             let out = store.retire(&id, &retired_at, recorded_at.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
+        Cmd::Merge {
+            from_id,
+            into_id,
+            merged_at,
+            recorded_at,
+        } => {
+            let out = store.merge(&from_id, &into_id, &merged_at, recorded_at.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Cmd::Get { id } => {
             println!("{}", serde_json::to_string_pretty(&store.get(&id)?)?);
         }
@@ -832,9 +869,12 @@ fn run(cli: Cli) -> Result<()> {
             known_as_of,
             max_hops,
             limit,
+            detail,
+            track_access,
+            boost_salience,
             context_only,
         } => {
-            let res = store.retrieve_bitemporal(
+            let res = store.retrieve_with_options(
                 &query,
                 CallerContext {
                     team: team.as_deref(),
@@ -846,6 +886,11 @@ fn run(cli: Cli) -> Result<()> {
                 max_hops,
                 limit,
                 None,
+                RetrieveOptions {
+                    detail: detail.into(),
+                    track_access,
+                    boost_salience,
+                },
             )?;
             if context_only {
                 println!("{}", res.prompt_context);
