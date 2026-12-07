@@ -19,8 +19,10 @@ const SKIP_DIRS: &[&str] = &[".git", ".obsidian", ".trash", "node_modules", "tar
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestMdReport {
     pub files_scanned: usize,
+    pub files_skipped: usize,
     pub sources_registered: usize,
     pub items_ingested: usize,
+    pub items_retired: usize,
     pub aliases_registered: usize,
     pub edges_created: usize,
     pub conflicts: Vec<String>,
@@ -283,6 +285,28 @@ impl Ntkg {
         default_effective_from: &str,
         policy: ConflictPolicy,
     ) -> Result<IngestMdReport> {
+        self.ingest_markdown_dir_incremental(
+            dir,
+            default_scope,
+            default_category,
+            default_effective_from,
+            policy,
+            false,
+        )
+    }
+
+    /// Deterministically ingest a directory of Markdown / Obsidian files with optional
+    /// incremental SHA-256 skip (`changed_only = true`): unchanged files are skipped with zero
+    /// writes, and modified files retire their previous active sections before inserting new ones.
+    pub fn ingest_markdown_dir_incremental(
+        &mut self,
+        dir: &Path,
+        default_scope: &str,
+        default_category: &str,
+        default_effective_from: &str,
+        policy: ConflictPolicy,
+        changed_only: bool,
+    ) -> Result<IngestMdReport> {
         let mut files = Vec::new();
         collect_md_files(dir, &mut files)?;
 
@@ -302,29 +326,62 @@ impl Ntkg {
             ..Default::default()
         };
 
-        for pf in &parsed {
+        let mut changed_indices = Vec::new();
+        for (idx, pf) in parsed.iter_mut().enumerate() {
             let eff = pf
                 .fm
                 .effective_from
                 .as_deref()
-                .unwrap_or(default_effective_from);
-            let rec = pf.fm.recorded_at.as_deref().unwrap_or(eff);
-            let scope = pf.fm.scope.as_deref().unwrap_or(default_scope);
-            let cat = pf.fm.category.as_deref().unwrap_or(default_category);
+                .unwrap_or(default_effective_from)
+                .to_string();
+            let rec = pf
+                .fm
+                .recorded_at
+                .as_deref()
+                .unwrap_or(&eff)
+                .to_string();
+            let scope = pf
+                .fm
+                .scope
+                .as_deref()
+                .unwrap_or(default_scope)
+                .to_string();
+            let cat = pf
+                .fm
+                .category
+                .as_deref()
+                .unwrap_or(default_category)
+                .to_string();
 
-            self.add_source_with_replace(&pf.rel_path, &pf.content, rec, true)?;
+            let digest = crate::sha256::sha256_hex(pf.content.trim().as_bytes());
+            if changed_only {
+                if let Some(prev_sha) = self.source_sha256(&pf.rel_path)? {
+                    if prev_sha == digest {
+                        rep.files_skipped += 1;
+                        continue;
+                    }
+                    let retired = self.retire_active_by_source(&pf.rel_path, &eff, &rec)?;
+                    rep.items_retired += retired;
+                }
+            }
+
+            self.add_source_with_replace(&pf.rel_path, &pf.content, &rec, true)?;
             rep.sources_registered += 1;
 
             for alias in &pf.fm.aliases {
-                self.add_alias(alias, &pf.sections[0].title, scope)?;
+                self.add_alias(alias, &pf.sections[0].title, &scope)?;
                 rep.aliases_registered += 1;
             }
 
-            for sec in &pf.sections {
+            let short_sha = &digest[..8];
+            for sec in &mut pf.sections {
+                if self.item_id_exists(&sec.id)? {
+                    sec.id = format!("{}-v{short_sha}", sec.id);
+                }
                 let item = NewMemoryItem {
                     id: sec.id.clone(),
-                    scope: scope.to_string(),
-                    category: cat.to_string(),
+                    scope: scope.clone(),
+                    category: cat.clone(),
                     subject_key: if sec.is_root {
                         pf.fm.subject_key.clone()
                     } else {
@@ -335,8 +392,8 @@ impl Ntkg {
                     source_doc_id: Some(pf.rel_path.clone()),
                     source_quote: Some(sec.quote.clone()),
                     source_loc: Some(format!("line:{}", sec.line_no)),
-                    effective_from: eff.to_string(),
-                    recorded_at: Some(rec.to_string()),
+                    effective_from: eff.clone(),
+                    recorded_at: Some(rec.clone()),
                     retired_at: None,
                     retired_recorded_at: None,
                     replaced_by: None,
@@ -347,10 +404,16 @@ impl Ntkg {
                 rep.conflicts.extend(out.conflicts);
                 rep.superseded_ids.extend(out.superseded_ids);
             }
+            pf.root_item_id = pf.sections[0].id.clone();
+            stem_to_id.insert(pf.stem_lower.clone(), pf.root_item_id.clone());
+            let rel_no_ext = pf.rel_path.trim_end_matches(".md").to_lowercase();
+            stem_to_id.insert(rel_no_ext, pf.root_item_id.clone());
+            changed_indices.push(idx);
         }
 
-        // Second pass: resolve [[wikilinks]] to LINKS_TO bi-temporal edges
-        for pf in &parsed {
+        // Second pass: resolve [[wikilinks]] to LINKS_TO bi-temporal edges for changed files
+        for idx in changed_indices {
+            let pf = &parsed[idx];
             let eff = pf
                 .fm
                 .effective_from

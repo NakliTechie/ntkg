@@ -550,6 +550,49 @@ impl Ntkg {
         })
     }
 
+    /// Return the stored SHA-256 hex digest for a registered `doc_id`, if present.
+    pub fn source_sha256(&self, doc_id: &str) -> Result<Option<String>> {
+        let doc_id = sanitize(doc_id, "doc_id")?;
+        let sha: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT sha256 FROM memory_sources WHERE doc_id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(sha)
+    }
+
+    /// Check whether a fact ID already exists in `memory_items` (active or retired).
+    pub(crate) fn item_id_exists(&self, id: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row("SELECT 1 FROM memory_items WHERE id = ?1", params![id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Retire all currently active facts whose `source_doc_id` matches `doc_id`.
+    pub(crate) fn retire_active_by_source(
+        &mut self,
+        doc_id: &str,
+        retired_at: &str,
+        recorded_at: &str,
+    ) -> Result<usize> {
+        let retired_at = validate_date(retired_at, "retired_at")?;
+        let recorded_at = validate_date(recorded_at, "recorded_at")?;
+        let changed = self.conn.execute(
+            "UPDATE memory_items
+                SET retired_at = ?1, retired_recorded_at = ?2
+              WHERE source_doc_id = ?3 AND retired_at IS NULL",
+            params![retired_at, recorded_at, doc_id],
+        )?;
+        Ok(changed)
+    }
+
     pub fn add_alias(&self, alias: &str, canonical: &str, scope: &str) -> Result<()> {
         let a = sanitize(alias, "alias")?.to_lowercase();
         let c = sanitize(canonical, "canonical")?;

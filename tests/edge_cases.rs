@@ -1718,3 +1718,62 @@ fn e99_mcp_ntkg_merge_and_retrieve_summary_end_to_end() {
     assert_eq!(ret_res["hits"][0]["item"]["id"], "main");
     assert_eq!(ret_res["hits"][0]["item"]["body"], "");
 }
+
+#[test]
+fn e100_ingest_md_changed_only_skips_unchanged_and_supersedes_modified() {
+    let td = TempDir::new("md-inc");
+    let vault = td.path.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(vault.join("a.md"), "# Policy A\nVersion one rule for alpha.\n").unwrap();
+    std::fs::write(vault.join("b.md"), "# Policy B\nUnchanged rule for beta.\n").unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let r1 = s
+        .ingest_markdown_dir_incremental(&vault, "company", "docs", "2026-01-01", ConflictPolicy::Warn, true)
+        .unwrap();
+    assert_eq!(r1.files_scanned, 2);
+    assert_eq!(r1.files_skipped, 0);
+    assert_eq!(r1.items_ingested, 2);
+
+    // Second run with no changes skips both files cleanly
+    let r2 = s
+        .ingest_markdown_dir_incremental(&vault, "company", "docs", "2026-02-01", ConflictPolicy::Warn, true)
+        .unwrap();
+    assert_eq!(r2.files_scanned, 2);
+    assert_eq!(r2.files_skipped, 2);
+    assert_eq!(r2.items_ingested, 0);
+    assert_eq!(r2.items_retired, 0);
+
+    // Modify only a.md; third run skips b.md, retires old a.md section, inserts new version
+    std::fs::write(vault.join("a.md"), "# Policy A\nVersion two updated rule for alpha.\n").unwrap();
+    let r3 = s
+        .ingest_markdown_dir_incremental(&vault, "company", "docs", "2026-03-01", ConflictPolicy::Warn, true)
+        .unwrap();
+    assert_eq!(r3.files_skipped, 1);
+    assert_eq!(r3.items_retired, 1);
+    assert_eq!(r3.items_ingested, 1);
+
+    // Bi-temporal check: Jan sees v1, Apr sees v2
+    let jan = s.retrieve("alpha rule", CallerContext::default(), "2026-01-15", 5).unwrap();
+    assert!(jan.hits[0].item.body.contains("Version one"));
+    let apr = s.retrieve("alpha rule", CallerContext::default(), "2026-04-01", 5).unwrap();
+    assert!(apr.hits[0].item.body.contains("Version two"));
+}
+
+#[test]
+fn e101_cli_init_hooks_outputs_valid_json_for_all_clients() {
+    for client in ["claude", "cursor", "codex"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ntkg"))
+            .args(["--db", "project.sqlite", "init-hooks", client, "--notes-dir", "plan"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "client={client} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["client"], client);
+        assert!(v["files"].is_object());
+    }
+}

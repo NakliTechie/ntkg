@@ -60,6 +60,13 @@ impl From<DetailArg> for DetailLevel {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum HookClient {
+    Claude,
+    Cursor,
+    Codex,
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Insert a fact with optional contradiction policy, CAS guard, and provenance.
@@ -206,6 +213,14 @@ enum Cmd {
         #[arg(long, default_value = "docs")] category: String,
         #[arg(long, default_value = "2026-01-01")] effective_from: String,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+        /// Skip unchanged files by SHA-256 and retire previous active sections of modified files.
+        #[arg(long)] changed_only: bool,
+    },
+    /// Print ready-to-drop MCP config and session-end capture hook templates for an AI coding client.
+    InitHooks {
+        #[arg(value_enum)] client: HookClient,
+        /// Directory of Markdown notes to sync incrementally on session end.
+        #[arg(long, default_value = "docs")] notes_dir: String,
     },
     /// Print canonical JSON tool manifest.
     Manifest,
@@ -674,6 +689,74 @@ fn run_mcp(
     Ok(())
 }
 
+fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> Result<()> {
+    let db_str = db.to_string_lossy();
+    let sync_cmd = format!(
+        "ntkg --db {db_str} ingest-md {notes_dir} --changed-only --effective-from $(date +%F)"
+    );
+    let out = match client {
+        HookClient::Claude => json!({
+            "client": "claude",
+            "files": {
+                ".mcp.json": {
+                    "mcpServers": {
+                        "ntkg": {
+                            "command": "ntkg",
+                            "args": ["--db", db_str, "mcp"]
+                        }
+                    }
+                },
+                ".claude/settings.json": {
+                    "hooks": {
+                        "Stop": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": sync_cmd
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        }),
+        HookClient::Cursor => json!({
+            "client": "cursor",
+            "files": {
+                ".cursor/mcp.json": {
+                    "mcpServers": {
+                        "ntkg": {
+                            "command": "ntkg",
+                            "args": ["--db", db_str, "mcp"]
+                        }
+                    }
+                },
+                ".cursor/hooks.json": {
+                    "version": 1,
+                    "hooks": {
+                        "stop": [
+                            { "command": sync_cmd }
+                        ]
+                    }
+                }
+            }
+        }),
+        HookClient::Codex => json!({
+            "client": "codex",
+            "files": {
+                "~/.codex/config.toml": format!(
+                    "[mcp_servers.ntkg]\ncommand = \"ntkg\"\nargs = [\"--db\", \"{db_str}\", \"mcp\"]\n"
+                ),
+                "post_session_sync": sync_cmd
+            }
+        }),
+    };
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Manifest => {
@@ -682,6 +765,9 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Bench { facts, queries } => return run_bench(facts, queries),
         Cmd::Eval => return run_eval(),
+        Cmd::InitHooks { client, notes_dir } => {
+            return run_init_hooks(client, &cli.db, &notes_dir);
+        }
         _ => {}
     }
 
@@ -958,13 +1044,15 @@ fn run(cli: Cli) -> Result<()> {
             category,
             effective_from,
             conflict_policy,
+            changed_only,
         } => {
-            let rep = store.ingest_markdown_dir(
+            let rep = store.ingest_markdown_dir_incremental(
                 &dir,
                 &scope,
                 &category,
                 &effective_from,
                 conflict_policy.into(),
+                changed_only,
             )?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
@@ -972,7 +1060,7 @@ fn run(cli: Cli) -> Result<()> {
             lock_team,
             lock_user,
         } => run_mcp(store, lock_team, lock_user)?,
-        Cmd::Manifest | Cmd::Bench { .. } | Cmd::Eval => unreachable!(),
+        Cmd::Manifest | Cmd::Bench { .. } | Cmd::Eval | Cmd::InitHooks { .. } => unreachable!(),
     }
     Ok(())
 }
