@@ -15,11 +15,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             ext: tar.gz
             bin: ntkg
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             ext: tar.gz
             bin: ntkg
@@ -50,7 +50,7 @@ jobs:
           STAGE="ntkg-${TAG}-${{ matrix.target }}"
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
-          cp README.md LICENSE DRIVER.md "${STAGE}/"
+          cp README.md LICENSE NOTICE "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
 
       - name: Package Windows archive
@@ -61,7 +61,7 @@ jobs:
           $stage = "ntkg-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
-          Copy-Item README.md, LICENSE, DRIVER.md "$stage/"
+          Copy-Item README.md, LICENSE, NOTICE "$stage/"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip"
 
       - name: Upload build archive
