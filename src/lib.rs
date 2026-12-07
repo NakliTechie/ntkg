@@ -12,6 +12,7 @@
 
 pub mod error;
 pub mod manifest;
+pub mod markdown;
 #[cfg(feature = "http-adapters")]
 pub mod rerank;
 mod sha256;
@@ -27,6 +28,7 @@ use serde_json::{json, Value};
 
 pub use error::{classify_error, ErrorCode, NtkgError};
 pub use manifest::{manifest, TOOL_NAMES};
+pub use markdown::IngestMdReport;
 pub use types::{
     AnswerableReport, CallerContext, ConflictGroup, ConflictPolicy, ConflictQueueReport,
     DiffReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, JsonlRecord, ListResult,

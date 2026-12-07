@@ -1331,3 +1331,176 @@ fn e89_and_first_ranking_prefers_all_term_match_over_partial() {
     let r = s.retrieve("WebSocket Protocol", CallerContext::default(), "2026-06-01", 5).unwrap();
     assert_eq!(r.hits[0].item.id, "exact");
 }
+
+#[test]
+fn e90_ingest_md_walks_nested_dirs_and_skips_hidden() {
+    let td = TempDir::new("md-walk");
+    let vault = td.path.join("vault");
+    std::fs::create_dir_all(vault.join("eng")).unwrap();
+    std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
+    std::fs::create_dir_all(vault.join(".git")).unwrap();
+    std::fs::write(vault.join("handbook.md"), "# Handbook\nCompany core handbook overview.\n").unwrap();
+    std::fs::write(vault.join("eng/deploy.md"), "# Deploy Runbook\nBlue-green canary rollout steps.\n").unwrap();
+    std::fs::write(vault.join(".obsidian/secret.md"), "# Secret\nShould be skipped.\n").unwrap();
+    std::fs::write(vault.join(".git/ignored.md"), "# Git\nShould be skipped.\n").unwrap();
+    std::fs::write(vault.join("notes.txt"), "Plain text file is ignored.\n").unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let rep = s
+        .ingest_markdown_dir(&vault, "company", "docs", "2026-01-01", ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.files_scanned, 2);
+    assert_eq!(rep.sources_registered, 2);
+    assert_eq!(rep.items_ingested, 2);
+
+    // Sources registered for visible .md files (re-registering with different content conflicts)
+    assert_eq!(
+        classify_error(&s.add_source("handbook.md", "other", "2026-01-01").unwrap_err()).code,
+        ErrorCode::Conflict
+    );
+    assert_eq!(
+        classify_error(&s.add_source("eng/deploy.md", "other", "2026-01-01").unwrap_err()).code,
+        ErrorCode::Conflict
+    );
+    // Hidden folder was skipped so its doc_id is not registered
+    assert!(s.add_source(".obsidian/secret.md", "new", "2026-01-01").is_ok());
+}
+
+#[test]
+fn e91_ingest_md_frontmatter_and_aliases() {
+    let td = TempDir::new("md-fm");
+    let vault = td.path.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join("leave.md"),
+        "---\ntitle: Annual Leave Policy\nscope: company\ncategory: hr\neffective_from: 2026-02-01\nsubject_key: annual-leave\naliases: [PTO, vacation]\n---\n\nEmployees receive 22 days of paid leave per calendar year.\n",
+    )
+    .unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let rep = s
+        .ingest_markdown_dir(&vault, "company", "docs", "2026-01-01", ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.items_ingested, 1);
+    assert_eq!(rep.aliases_registered, 2);
+
+    let r = s
+        .retrieve("PTO", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].item.category, "hr");
+    assert_eq!(r.hits[0].item.subject_key.as_deref(), Some("annual-leave"));
+    assert_eq!(r.hits[0].item.effective_from, "2026-02-01");
+}
+
+#[test]
+fn e92_ingest_md_sections_and_verbatim_source_quotes() {
+    let td = TempDir::new("md-sec");
+    let vault = td.path.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let raw = "# Security Overview\nAll laptops require full-disk encryption.\n\n## Key Rotation\nRotate production API keys every 90 days.\n\n## Incident Escalation\nPage the on-call engineer within 15 minutes.\n";
+    std::fs::write(vault.join("security.md"), raw).unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let rep = s
+        .ingest_markdown_dir(&vault, "company", "it", "2026-01-01", ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.items_ingested, 3);
+
+    let r = s
+        .retrieve("production API keys 90 days", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert!(!r.hits.is_empty());
+    let hit = &r.hits[0].item;
+    assert_eq!(hit.title, "Key Rotation");
+    assert_eq!(hit.source_doc_id.as_deref(), Some("security.md"));
+    assert!(hit.source_loc.as_deref().unwrap_or("").starts_with("line:"));
+    let quote = hit.source_quote.as_deref().unwrap();
+    assert!(raw.contains(quote));
+    assert!(quote.contains("Rotate production API keys every 90 days."));
+}
+
+#[test]
+fn e93_ingest_md_wikilinks_create_edges_and_1hop_retrieval() {
+    let td = TempDir::new("md-wiki");
+    let vault = td.path.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join("onboarding.md"),
+        "# Onboarding Checklist\nNew hires must complete [[security-guide]] and review [[vpn-setup|VPN Setup]].\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault.join("security-guide.md"),
+        "# Security Guide\nEnable hardware MFA tokens before accessing staging.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        vault.join("vpn-setup.md"),
+        "# VPN Setup\nInstall Tailscale and sign in with SSO.\n",
+    )
+    .unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let rep = s
+        .ingest_markdown_dir(&vault, "company", "docs", "2026-01-01", ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.files_scanned, 3);
+    assert_eq!(rep.edges_created, 2);
+
+    let r = s
+        .retrieve_bitemporal(
+            "Onboarding Checklist",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            1,
+            5,
+            None,
+        )
+        .unwrap();
+    assert_eq!(r.hits[0].item.title, "Onboarding Checklist");
+    let rel_titles: Vec<&str> = r.related.iter().map(|x| x.item.title.as_str()).collect();
+    assert!(rel_titles.contains(&"Security Guide"));
+    assert!(rel_titles.contains(&"VPN Setup"));
+}
+
+#[test]
+fn e94_cli_ingest_md_end_to_end() {
+    let td = TempDir::new("md-cli");
+    let db = td.db("vault.sqlite");
+    let vault = td.path.join("notes");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::write(
+        vault.join("pricing.md"),
+        "# Enterprise Pricing\nVolume discounts above 25% require VP approval.\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ntkg"))
+        .args([
+            "--db",
+            db.to_str().unwrap(),
+            "ingest-md",
+            vault.to_str().unwrap(),
+            "--category",
+            "sales",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files_scanned"], 1);
+    assert_eq!(v["items_ingested"], 1);
+
+    let s = Ntkg::open(&db).unwrap();
+    let r = s
+        .retrieve("Enterprise Pricing VP approval", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].item.category, "sales");
+}

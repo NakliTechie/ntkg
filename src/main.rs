@@ -170,6 +170,15 @@ enum Cmd {
     Export {
         #[arg(long, default_value = "-")] file: String,
     },
+    /// Deterministically ingest a folder of Markdown / Obsidian notes (zero LLM calls).
+    IngestMd {
+        /// Root directory containing `.md` files.
+        dir: PathBuf,
+        #[arg(long, default_value = "company")] scope: String,
+        #[arg(long, default_value = "docs")] category: String,
+        #[arg(long, default_value = "2026-01-01")] effective_from: String,
+        #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+    },
     /// Print canonical JSON tool manifest.
     Manifest,
     /// Run a reproducible ingest + query benchmark (deletes temp DB on exit).
@@ -897,6 +906,22 @@ fn run(cli: Cli) -> Result<()> {
             if file != "-" {
                 println!("{}", json!({ "ok": true, "exported": count, "file": file }));
             }
+        }
+        Cmd::IngestMd {
+            dir,
+            scope,
+            category,
+            effective_from,
+            conflict_policy,
+        } => {
+            let rep = store.ingest_markdown_dir(
+                &dir,
+                &scope,
+                &category,
+                &effective_from,
+                conflict_policy.into(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Mcp {
             lock_team,

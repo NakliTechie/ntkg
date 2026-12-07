@@ -1,0 +1,383 @@
+//! Deterministic, zero-LLM Markdown / Obsidian folder ingestion (`ntkg ingest-md`).
+//!
+//! Walks `.md` files under a directory, registers each file verbatim as a SHA-256 `memory_sources`
+//! document, parses optional YAML frontmatter (`title`, `scope`, `category`, `effective_from`,
+//! `recorded_at`, `subject_key`, `aliases`), splits sections by `#`/`##` headings with verbatim
+//! `source_quote` + `source_loc` (`line:<N>`), and turns `[[wikilinks]]` into `LINKS_TO` edges.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::{ConflictPolicy, MemoryEdge, NewMemoryItem, Ntkg};
+
+const SKIP_DIRS: &[&str] = &[".git", ".obsidian", ".trash", "node_modules", "target"];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestMdReport {
+    pub files_scanned: usize,
+    pub sources_registered: usize,
+    pub items_ingested: usize,
+    pub aliases_registered: usize,
+    pub edges_created: usize,
+    pub conflicts: Vec<String>,
+    pub superseded_ids: Vec<String>,
+}
+
+#[derive(Default)]
+struct Frontmatter {
+    title: Option<String>,
+    scope: Option<String>,
+    category: Option<String>,
+    effective_from: Option<String>,
+    recorded_at: Option<String>,
+    subject_key: Option<String>,
+    aliases: Vec<String>,
+}
+
+struct ParsedFile {
+    rel_path: String,
+    stem_lower: String,
+    root_item_id: String,
+    content: String,
+    fm: Frontmatter,
+    sections: Vec<Section>,
+    wikilinks: Vec<String>,
+}
+
+struct Section {
+    id: String,
+    title: String,
+    body: String,
+    quote: String,
+    line_no: usize,
+    is_root: bool,
+}
+
+fn collect_md_files(cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(cur)
+        .with_context(|| format!("read_dir {}", cur.display()))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if p.is_dir() {
+            if !name_s.starts_with('.') && !SKIP_DIRS.contains(&name_s.as_ref()) {
+                collect_md_files(&p, out)?;
+            }
+        } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+fn parse_frontmatter(lines: &[&str]) -> (Frontmatter, usize) {
+    let mut fm = Frontmatter::default();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return (fm, 0);
+    }
+    let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") else {
+        return (fm, 0);
+    };
+    let end_line = end_idx + 1;
+    for line in &lines[1..end_line] {
+        let trimmed = line.trim();
+        let Some((k, v)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_lowercase();
+        let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "title" => fm.title = Some(val.to_string()),
+            "scope" => fm.scope = Some(val.to_string()),
+            "category" => fm.category = Some(val.to_string()),
+            "effective_from" | "date" => fm.effective_from = Some(val.to_string()),
+            "recorded_at" => fm.recorded_at = Some(val.to_string()),
+            "subject_key" => fm.subject_key = Some(val.to_string()),
+            "aliases" => {
+                let inner = val.trim_start_matches('[').trim_end_matches(']');
+                for part in inner.split(',') {
+                    let a = part.trim().trim_matches('"').trim_matches('\'').trim();
+                    if !a.is_empty() {
+                        fm.aliases.push(a.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (fm, end_line + 1)
+}
+
+fn extract_wikilinks(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            break;
+        };
+        let inner = &after[..end];
+        let target = inner
+            .split('|')
+            .next()
+            .unwrap_or("")
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !target.is_empty() {
+            links.push(target.to_lowercase());
+        }
+        rest = &after[end + 2..];
+    }
+    links
+}
+
+fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
+    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if content.trim().is_empty() {
+        return Ok(None);
+    }
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note")
+        .to_string();
+    let stem_lower = stem.to_lowercase();
+    let base_id = format!("md-{}", slugify(rel.trim_end_matches(".md")));
+
+    let lines: Vec<&str> = content.lines().collect();
+    let (fm, body_start) = parse_frontmatter(&lines);
+    let doc_title = fm.title.clone().unwrap_or_else(|| stem.clone());
+    let wikilinks = extract_wikilinks(&content);
+
+    let mut sections: Vec<Section> = Vec::new();
+    let mut cur_title = doc_title.clone();
+    let mut cur_line_no = body_start + 1;
+    let mut cur_lines: Vec<&str> = Vec::new();
+    let mut sec_idx = 0usize;
+
+    let flush = |sections: &mut Vec<Section>,
+                 base_id: &str,
+                 sec_idx: &mut usize,
+                 title: &str,
+                 line_no: usize,
+                 buf: &mut Vec<&str>| {
+        let body_joined = buf.join("\n").trim().to_string();
+        if body_joined.is_empty() {
+            buf.clear();
+            return;
+        }
+        let quote = buf
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let is_root = *sec_idx == 0;
+        let id = if is_root {
+            base_id.to_string()
+        } else {
+            format!("{base_id}-s{}", *sec_idx)
+        };
+        *sec_idx += 1;
+        sections.push(Section {
+            id,
+            title: title.to_string(),
+            body: body_joined,
+            quote,
+            line_no,
+            is_root,
+        });
+        buf.clear();
+    };
+
+    for (offset, &line) in lines[body_start..].iter().enumerate() {
+        let abs_line = body_start + offset + 1;
+        let trimmed = line.trim();
+        if let Some(h) = trimmed
+            .strip_prefix("## ")
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            flush(
+                &mut sections,
+                &base_id,
+                &mut sec_idx,
+                &cur_title,
+                cur_line_no,
+                &mut cur_lines,
+            );
+            cur_title = h.trim().to_string();
+            cur_line_no = abs_line;
+        } else {
+            if cur_lines.is_empty() && !trimmed.is_empty() {
+                cur_line_no = abs_line;
+            }
+            cur_lines.push(line);
+        }
+    }
+    flush(
+        &mut sections,
+        &base_id,
+        &mut sec_idx,
+        &cur_title,
+        cur_line_no,
+        &mut cur_lines,
+    );
+
+    if sections.is_empty() {
+        return Ok(None);
+    }
+
+    let root_item_id = sections[0].id.clone();
+    Ok(Some(ParsedFile {
+        rel_path: rel,
+        stem_lower,
+        root_item_id,
+        content,
+        fm,
+        sections,
+        wikilinks,
+    }))
+}
+
+impl Ntkg {
+    /// Deterministically ingest a directory of Markdown / Obsidian files with zero LLM calls:
+    /// registers each file as a SHA-256 source, extracts frontmatter + `#`/`##` sections with
+    /// verbatim quotes verified against the source, registers aliases, and links `[[wikilinks]]`.
+    pub fn ingest_markdown_dir(
+        &mut self,
+        dir: &Path,
+        default_scope: &str,
+        default_category: &str,
+        default_effective_from: &str,
+        policy: ConflictPolicy,
+    ) -> Result<IngestMdReport> {
+        let mut files = Vec::new();
+        collect_md_files(dir, &mut files)?;
+
+        let mut parsed = Vec::new();
+        let mut stem_to_id: HashMap<String, String> = HashMap::new();
+        for f in &files {
+            if let Some(pf) = parse_markdown_file(dir, f)? {
+                stem_to_id.insert(pf.stem_lower.clone(), pf.root_item_id.clone());
+                let rel_no_ext = pf.rel_path.trim_end_matches(".md").to_lowercase();
+                stem_to_id.insert(rel_no_ext, pf.root_item_id.clone());
+                parsed.push(pf);
+            }
+        }
+
+        let mut rep = IngestMdReport {
+            files_scanned: files.len(),
+            ..Default::default()
+        };
+
+        for pf in &parsed {
+            let eff = pf
+                .fm
+                .effective_from
+                .as_deref()
+                .unwrap_or(default_effective_from);
+            let rec = pf.fm.recorded_at.as_deref().unwrap_or(eff);
+            let scope = pf.fm.scope.as_deref().unwrap_or(default_scope);
+            let cat = pf.fm.category.as_deref().unwrap_or(default_category);
+
+            self.add_source_with_replace(&pf.rel_path, &pf.content, rec, true)?;
+            rep.sources_registered += 1;
+
+            for alias in &pf.fm.aliases {
+                self.add_alias(alias, &pf.sections[0].title, scope)?;
+                rep.aliases_registered += 1;
+            }
+
+            for sec in &pf.sections {
+                let item = NewMemoryItem {
+                    id: sec.id.clone(),
+                    scope: scope.to_string(),
+                    category: cat.to_string(),
+                    subject_key: if sec.is_root {
+                        pf.fm.subject_key.clone()
+                    } else {
+                        None
+                    },
+                    title: sec.title.clone(),
+                    body: sec.body.clone(),
+                    source_doc_id: Some(pf.rel_path.clone()),
+                    source_quote: Some(sec.quote.clone()),
+                    source_loc: Some(format!("line:{}", sec.line_no)),
+                    effective_from: eff.to_string(),
+                    recorded_at: Some(rec.to_string()),
+                    retired_at: None,
+                    retired_recorded_at: None,
+                    replaced_by: None,
+                    updated_by: "ingest-md".to_string(),
+                };
+                let out = self.insert_checked(&item, policy)?;
+                rep.items_ingested += 1;
+                rep.conflicts.extend(out.conflicts);
+                rep.superseded_ids.extend(out.superseded_ids);
+            }
+        }
+
+        // Second pass: resolve [[wikilinks]] to LINKS_TO bi-temporal edges
+        for pf in &parsed {
+            let eff = pf
+                .fm
+                .effective_from
+                .as_deref()
+                .unwrap_or(default_effective_from);
+            let rec = pf.fm.recorded_at.as_deref().unwrap_or(eff);
+            for link in &pf.wikilinks {
+                if let Some(target_id) = stem_to_id.get(link) {
+                    if target_id != &pf.root_item_id {
+                        self.add_edge(&MemoryEdge {
+                            from_id: pf.root_item_id.clone(),
+                            rel_type: "LINKS_TO".into(),
+                            to_id: target_id.clone(),
+                            effective_from: eff.to_string(),
+                            retired_at: None,
+                            recorded_at: Some(rec.to_string()),
+                            retired_recorded_at: None,
+                            source_doc_id: Some(pf.rel_path.clone()),
+                            source_quote: None,
+                            qualifiers: None,
+                        })?;
+                        rep.edges_created += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(rep)
+    }
+}
