@@ -20,10 +20,10 @@
 
 | Method | Command |
 |---|---|
+| crates.io CLI | `cargo install ntkg` |
 | Prebuilt binary | Download macOS, Linux, or Windows archives + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NakliTechie/ntkg/releases) |
-| Source build | `git clone https://github.com/NakliTechie/ntkg && cd ntkg && cargo build --release` |
-| Rust crate | `ntkg = { git = "https://github.com/NakliTechie/ntkg" }` |
-| Optional embeddings | `ntkg = { git = "https://github.com/NakliTechie/ntkg", features = ["http-adapters"] }` |
+| Rust crate | `ntkg = "0.6"` |
+| Optional embeddings | `ntkg = { version = "0.6", features = ["http-adapters"] }` |
 
 Run `ntkg` against any `.sqlite` path; it initializes the schema automatically, writes facts with valid and transaction dates, and serves the same 15 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp` (or generate ready-to-drop config with `ntkg init-hooks claude|cursor|codex`), or run your first write and query:
 
