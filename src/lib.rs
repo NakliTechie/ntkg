@@ -2257,6 +2257,12 @@ impl Ntkg {
             .map(|t| format!("\"{}\"", t.replace('"', "")))
             .collect();
         let fts_or_query = quoted_terms.join(" OR ");
+        let fts_phrase_query =
+            if expanded_aliases.is_empty() && (2..=5).contains(&quoted_terms.len()) {
+                Some(format!("\"{}\"", fts_terms.join(" ").replace('"', "")))
+            } else {
+                None
+            };
         let fts_and_query = if expanded_aliases.is_empty() && quoted_terms.len() > 1 {
             Some(quoted_terms.join(" "))
         } else {
@@ -2383,9 +2389,14 @@ impl Ntkg {
             Ok(())
         };
 
-        // AND-first ranking: prefer documents matching all query terms before falling back to OR.
-        if let Some(ref and_q) = fts_and_query {
-            run_fts(and_q, limit, &mut hits, &mut hit_ids)?;
+        // Phrase-first -> AND -> OR deterministic ranking cascade.
+        if let Some(ref phrase_q) = fts_phrase_query {
+            run_fts(phrase_q, limit, &mut hits, &mut hit_ids)?;
+        }
+        if hits.len() < limit {
+            if let Some(ref and_q) = fts_and_query {
+                run_fts(and_q, limit - hits.len(), &mut hits, &mut hit_ids)?;
+            }
         }
         if hits.len() < limit {
             run_fts(&fts_or_query, limit - hits.len(), &mut hits, &mut hit_ids)?;

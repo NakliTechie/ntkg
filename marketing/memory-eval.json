@@ -7,9 +7,9 @@
   "hit_at_3": 1.0,
   "mrr": 0.9688,
   "abstention_accuracy": 1.0,
-  "ingest_ms": 3.72,
-  "mcp_p50_ms": 0.38,
-  "mcp_p95_ms": 0.627,
+  "ingest_ms": 17.63,
+  "mcp_p50_ms": 0.392,
+  "mcp_p95_ms": 0.562,
   "summary_prompt_char_reduction_pct": 29.6,
   "db_bytes": 114688
 }

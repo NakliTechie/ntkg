@@ -2,18 +2,18 @@
 
 <p align="center">
   <strong>ntkg stores bi-temporal facts, bi-temporal edges, and SHA-256 source documents in one SQLite file, serving a Rust crate, a CLI, and a stdio MCP server.</strong><br/>
-  It builds from source (Rust 1.88+) into one 3.0 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
+  It builds from source (Rust 1.88+) into one 3.2 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
 </p>
 
 <p align="center">
-  <img alt="version 0.6.0" src="https://img.shields.io/badge/release-v0.6.0-0f172a?style=flat-square"/>
+  <img alt="version 0.7.0" src="https://img.shields.io/badge/release-v0.7.0-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
-  <img alt="single binary 3.0 MB" src="https://img.shields.io/badge/binary-3.0%20MB-0f172a?style=flat-square"/>
+  <img alt="single binary 3.2 MB" src="https://img.shields.io/badge/binary-3.2%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
 </p>
 
 <p align="center">
-  <img src="marketing/social.png" alt="ntkg summary card showing a 3.0 MB Rust binary, millisecond queries over SQLite and FTS5, and 15 stdio MCP tools"/>
+  <img src="marketing/social.png" alt="ntkg summary card showing a 3.0 MB Rust binary, millisecond queries over SQLite and FTS5, and 18 stdio MCP tools"/>
 </p>
 
 ## Install
@@ -22,10 +22,10 @@
 |---|---|
 | crates.io CLI | `cargo install ntkg` |
 | Prebuilt binary | Download macOS, Linux, or Windows archives + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NakliTechie/ntkg/releases) |
-| Rust crate | `ntkg = "0.6"` |
-| Optional embeddings | `ntkg = { version = "0.6", features = ["http-adapters"] }` |
+| Rust crate | `ntkg = "0.7"` |
+| Optional embeddings | `ntkg = { version = "0.7", features = ["http-adapters"] }` |
 
-Run `ntkg` against any `.sqlite` path; it initializes the schema automatically, writes facts with valid and transaction dates, and serves the same 15 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp` (or generate ready-to-drop config with `ntkg init-hooks claude|cursor|codex`), or run your first write and query:
+Run `ntkg` against any `.sqlite` path; it initializes the schema automatically, writes facts with valid and transaction dates, and serves the same 18 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp` (or generate ready-to-drop config with `ntkg init-hooks claude|cursor|codex`), or run your first write and query:
 
 ```sh
 ntkg --db office.sqlite alias --alias pto --canonical "annual leave" --scope company
@@ -67,27 +67,25 @@ Tag facts and aliases with `company`, `dept:<team>`, or `user:<id>`. Retrieval e
 ```sh
 ntkg insert            # insert a fact with conflict policy, CAS guard, and provenance
 ntkg supersede         # atomically retire one fact and insert its replacement
-ntkg retire            # retire an active fact without inserting a replacement
-ntkg merge             # atomically merge duplicate fact into canonical fact (edges + alias)
-ntkg get               # fetch one fact with its incoming and outgoing bi-temporal edges
-ntkg history           # list bounded bi-temporal versions for a subject_key or id
-ntkg list              # paginate facts filtered by scope, category, and retirement
-ntkg conflicts         # list active facts sharing (scope, category, subject_key)
-ntkg source            # register an immutable SHA-256 source document (--replace to update)
-ntkg alias             # register a scoped synonym (supports punctuation and non-Latin)
-ntkg edge              # add a bi-temporal directed edge with provenance and qualifiers
+ntkg retire | merge    # retire a fact or atomically merge duplicate fact into canonical fact
+ntkg approve | reject  # review pending agent-written facts before they enter retrieval
+ntkg promote           # promote or transfer an active fact across scopes (preserving provenance)
+ntkg get | history     # fetch one fact with edges or list bounded bi-temporal versions
+ntkg list | conflicts  # paginate facts or inspect active contradictions on subject_key
+ntkg source | alias    # register SHA-256 source docs or bi-temporal scoped synonyms
+ntkg edge | category-rule # add bi-temporal edges or optional per-category write rules
 ntkg retrieve          # scoped bi-temporal retrieval (--detail summary|full, --boost-salience)
 ntkg check-answerable  # run LLM-free answerability check returning missing_terms
-ntkg diff              # list bounded additions and retirements in a transaction window
-ntkg stats             # print counts, open conflicts, scopes, categories, latest date
+ntkg diff | stats      # audit transaction windows or inspect counts and compaction_ratio
 ntkg import | export   # losslessly import or export JSONL sources, items, aliases, edges
-ntkg ingest-md <dir>   # ingest Markdown/Obsidian folders (--changed-only SHA-256 incremental)
+ntkg ingest-md <dir>   # 2-level Markdown/Obsidian outlines with byte-range pointers (--changed-only)
+ntkg import-okf | export-okf # interoperate with Open Knowledge Format (OKF v0.3) bundles
 ntkg init-hooks | embed # print Claude/Cursor/Codex hook config or populate local embeddings
-ntkg bench | eval      # run 10K/100K latency benchmark or 20-case retrieval quality eval
-ntkg mcp | manifest    # serve 15 tools over stdio JSON-RPC 2.0 or print canonical schema
+ntkg bench | eval      # 10K/100K latency benchmark, 20-case eval, or --golden <cases.jsonl>
+ntkg mcp | manifest    # serve 18 tools over stdio JSON-RPC 2.0 or print canonical schema
 ```
 
-All 15 operational commands are exposed identically over stdio MCP (`ntkg mcp`) from one canonical manifest (`ntkg manifest`).
+All 18 operational commands are exposed identically over stdio MCP (`ntkg mcp`) from one canonical manifest (`ntkg manifest`).
 
 ## Verify it yourself
 
@@ -97,7 +95,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 177 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 187 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 
