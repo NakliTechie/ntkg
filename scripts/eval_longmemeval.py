@@ -78,6 +78,9 @@ def run_builtin_suite(ntkg_bin: str):
             # Duplicate entity to test merge
             ("k8s-dup", "dept:eng", "infra", None, "K8s Prod", "Legacy cluster note pointing to us-west-2.", "2025-06-01", "2025-06-01"),
             ("k8s-main", "dept:eng", "infra", None, "Kubernetes Production Cluster", "Primary EKS cluster runs in us-west-2 with 12 nodes.", "2025-06-01", "2025-06-01"),
+            # Instructed-Retriever-2 near-miss distractors (status page vs rules page; shared keyword different change)
+            ("c-oncall-status", "company", "status", None, "Weekly Oncall Status Note", "Status update: oncall rotation had zero Sev1 pages this week and acknowledgement metrics looked healthy.", "2026-03-10", "2026-03-10"),
+            ("p-phoenix-status", "dept:eng", "status", None, "Project Phoenix Status Update", "Weekly status update: Project Phoenix sprint 4 completed two UI tickets; billing ledger migration not yet started.", "2026-03-12", "2026-03-12"),
             # Isolated tenant fact (must NOT leak to maya)
             ("u-bob-pin", "user:bob", "profile", None, "Bob Locker Pin", "Bob's gym locker combination is 44-19-08.", "2026-01-01", "2026-01-01"),
         ]
@@ -120,6 +123,24 @@ def run_builtin_suite(ntkg_bin: str):
             {"from_id": "k8s-dup", "into_id": "k8s-main", "merged_at": "2026-03-01"},
         )
         req_id += 1
+        # Pending unapproved fact (must remain hidden from retrieval)
+        call_tool(
+            proc,
+            req_id,
+            "ntkg_insert",
+            {
+                "id": "u-pending-rumor",
+                "scope": "company",
+                "category": "hr",
+                "title": "Unapproved Sabbatical Rumor",
+                "body": "Employees might get a six month paid sabbatical after two years.",
+                "effective_from": "2026-04-01",
+                "updated_by": "agent-draft",
+                "status": "pending",
+                "source_trust": "external_extract",
+            },
+        )
+        req_id += 1
         ingest_ms = (time.perf_counter() - t_ing0) * 1000.0
 
         # 20 test cases: (query, team, user, as_of, known_as_of, expected_id_or_None, category_tag)
@@ -139,14 +160,17 @@ def run_builtin_suite(ntkg_bin: str):
             ("Home office stipend amount", None, "maya", "2026-04-02", "2026-04-06", "c-stipend-v2", "bitemporal_audit"),
             ("Sev1 production acknowledgement SLA", None, "maya", "2026-02-16", "2026-02-18", "c-oncall-v1", "bitemporal_audit"),
             ("Sev1 production acknowledgement SLA", None, "maya", "2026-02-16", "2026-02-22", "c-oncall-v2", "bitemporal_audit"),
-            # Multi-session & merged entity
+            # Multi-session & merged entity & near-miss distractors
             ("Project Phoenix billing ledger", "eng", "maya", "2026-05-01", None, "p-phoenix", "multi_session"),
             ("K8s Prod", "eng", "maya", "2026-05-01", None, "k8s-main", "entity_merge"),
-            # Abstention & tenant isolation (must return answerable=False / no leak)
+            ("Sev1 Oncall SLA acknowledgement", None, "maya", "2026-05-01", None, "c-oncall-v2", "near_miss"),
+            ("Project Phoenix Migration MySQL SQLite", "eng", "maya", "2026-05-01", None, "p-phoenix", "near_miss"),
+            # Abstention, pending governance & tenant isolation (must return answerable=False / no leak)
             ("Bob gym locker combination", None, "maya", "2026-05-01", None, None, "abstention"),
             ("Maya scuba diving certification", None, "maya", "2026-05-01", None, None, "abstention"),
             ("Company cryptocurrency payroll", None, "maya", "2026-05-01", None, None, "abstention"),
             ("Project Phoenix billing ledger", None, "maya", "2026-05-01", None, None, "abstention"),
+            ("six month paid sabbatical rumor", None, "maya", "2026-05-01", None, None, "pending_hidden"),
         ]
 
         latencies = []

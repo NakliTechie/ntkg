@@ -2195,3 +2195,32 @@ fn e112_okf_v03_export_import_roundtrip() {
     assert_eq!(got.outgoing_edges[0].rel_type, "REPORTED_AT");
     assert_eq!(got.outgoing_edges[0].to_id, "okf-b");
 }
+
+#[test]
+fn e113_cli_eval_golden_jsonl_regression_runner() {
+    let td = TempDir::new("golden");
+    let db = td.db("g.sqlite");
+    let s = Ntkg::open(&db).unwrap();
+    s.insert(&item("sla-1", "company", "ops", None, "Sev1 SLA", "Acknowledge sev1 within 10 minutes.", "2026-01-01")).unwrap();
+    drop(s);
+
+    let golden = td.path.join("cases.jsonl");
+    std::fs::write(
+        &golden,
+        "{\"query\":\"sev1 acknowledge minutes\",\"as_of\":\"2026-06-01\",\"expected_id\":\"sla-1\"}\n\
+         {\"query\":\"mars rocket fuel stipend\",\"as_of\":\"2026-06-01\",\"expected_id\":null}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ntkg"))
+        .args(["--db", db.to_str().unwrap(), "eval", "--golden", golden.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["mode"], "golden");
+    assert_eq!(v["cases"], 2);
+    assert_eq!(v["hit_at_1"], 1.0);
+    assert_eq!(v["abstention_accuracy"], 1.0);
+    assert_eq!(v["passed"], true);
+}

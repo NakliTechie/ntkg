@@ -307,8 +307,11 @@ enum Cmd {
         #[arg(long, default_value_t = 10_000)] facts: usize,
         #[arg(long, default_value_t = 200)] queries: usize,
     },
-    /// Run deterministic retrieval quality evaluation (Hit@1, Hit@3, MRR, false-answerable rate).
-    Eval,
+    /// Run deterministic retrieval quality evaluation (built-in 20-case suite, or `--golden <cases.jsonl>` against `--db`).
+    Eval {
+        /// Optional path to a JSONL file of golden Q&A regression cases to run against `--db`.
+        #[arg(long)] golden: Option<PathBuf>,
+    },
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp {
         /// Optional server-bound team scope enforced on retrieval/listing calls.
@@ -835,6 +838,118 @@ fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> 
     Ok(())
 }
 
+fn run_golden_eval(db: &std::path::Path, golden_path: &std::path::Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct GoldenCase {
+        query: String,
+        #[serde(default = "default_eval_date")]
+        as_of: String,
+        #[serde(default)]
+        known_as_of: Option<String>,
+        #[serde(default)]
+        team: Option<String>,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        expected_id: Option<String>,
+    }
+    fn default_eval_date() -> String {
+        "2099-12-31".to_string()
+    }
+
+    let store = Ntkg::open(db)?;
+    let f = File::open(golden_path)?;
+    let mut pos = 0usize;
+    let mut neg = 0usize;
+    let mut hit1 = 0usize;
+    let mut hit3 = 0usize;
+    let mut mrr_sum = 0.0f64;
+    let mut neg_ok = 0usize;
+    let mut failures = Vec::new();
+
+    for (idx, line) in BufReader::new(f).lines().enumerate() {
+        let line = line?;
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let c: GoldenCase = serde_json::from_str(t)
+            .map_err(|e| anyhow::anyhow!("golden line {}: {e}", idx + 1))?;
+        let res = store.retrieve_bitemporal(
+            &c.query,
+            CallerContext {
+                team: c.team.as_deref(),
+                user: c.user.as_deref(),
+                category: c.category.as_deref(),
+            },
+            &c.as_of,
+            c.known_as_of.as_deref(),
+            2,
+            5,
+            None,
+        )?;
+        let ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
+        match c.expected_id.as_deref() {
+            Some(exp) => {
+                pos += 1;
+                if ids.first().copied() == Some(exp) {
+                    hit1 += 1;
+                } else {
+                    failures.push(json!({
+                        "line": idx + 1,
+                        "query": c.query,
+                        "expected": exp,
+                        "got_top": ids.first().copied(),
+                    }));
+                }
+                if ids.iter().take(3).any(|&id| id == exp) {
+                    hit3 += 1;
+                }
+                if let Some(rank) = ids.iter().position(|&id| id == exp) {
+                    mrr_sum += 1.0 / (rank + 1) as f64;
+                }
+            }
+            None => {
+                neg += 1;
+                if !res.answerable {
+                    neg_ok += 1;
+                } else {
+                    failures.push(json!({
+                        "line": idx + 1,
+                        "query": c.query,
+                        "expected": Value::Null,
+                        "got_top": ids.first().copied(),
+                    }));
+                }
+            }
+        }
+    }
+
+    let hit_at_1 = if pos > 0 { hit1 as f64 / pos as f64 } else { 1.0 };
+    let hit_at_3 = if pos > 0 { hit3 as f64 / pos as f64 } else { 1.0 };
+    let mrr = if pos > 0 { mrr_sum / pos as f64 } else { 1.0 };
+    let abstention_accuracy = if neg > 0 { neg_ok as f64 / neg as f64 } else { 1.0 };
+    let passed = failures.is_empty();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "mode": "golden",
+            "cases": pos + neg,
+            "positive_cases": pos,
+            "negative_cases": neg,
+            "hit_at_1": (hit_at_1 * 10000.0).round() / 10000.0,
+            "hit_at_3": (hit_at_3 * 10000.0).round() / 10000.0,
+            "mrr": (mrr * 10000.0).round() / 10000.0,
+            "abstention_accuracy": (abstention_accuracy * 10000.0).round() / 10000.0,
+            "passed": passed,
+            "failures": failures,
+        }))?
+    );
+    Ok(())
+}
+
 fn run(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Manifest => {
@@ -842,7 +957,8 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Cmd::Bench { facts, queries } => return run_bench(facts, queries),
-        Cmd::Eval => return run_eval(),
+        Cmd::Eval { golden: None } => return run_eval(),
+        Cmd::Eval { golden: Some(path) } => return run_golden_eval(&cli.db, &path),
         Cmd::InitHooks { client, notes_dir } => {
             return run_init_hooks(client, &cli.db, &notes_dir);
         }
@@ -1250,7 +1366,7 @@ fn run(cli: Cli) -> Result<()> {
             lock_team,
             lock_user,
         } => run_mcp(store, lock_team, lock_user)?,
-        Cmd::Manifest | Cmd::Bench { .. } | Cmd::Eval | Cmd::InitHooks { .. } => unreachable!(),
+        Cmd::Manifest | Cmd::Bench { .. } | Cmd::Eval { .. } | Cmd::InitHooks { .. } => unreachable!(),
     }
     Ok(())
 }
