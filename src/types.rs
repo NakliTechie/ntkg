@@ -1,6 +1,60 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FactStatus {
+    #[default]
+    Active,
+    Pending,
+    Rejected,
+}
+
+impl FactStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FactStatus::Active => "active",
+            FactStatus::Pending => "pending",
+            FactStatus::Rejected => "rejected",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "pending" => FactStatus::Pending,
+            "rejected" => FactStatus::Rejected,
+            _ => FactStatus::Active,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceTrust {
+    #[default]
+    UserStated,
+    VerifiedSource,
+    ExternalExtract,
+}
+
+impl SourceTrust {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SourceTrust::UserStated => "user_stated",
+            SourceTrust::VerifiedSource => "verified_source",
+            SourceTrust::ExternalExtract => "external_extract",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        match s {
+            "verified_source" => SourceTrust::VerifiedSource,
+            "external_extract" => SourceTrust::ExternalExtract,
+            _ => SourceTrust::UserStated,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MemoryItem {
     pub id: String,
@@ -23,6 +77,10 @@ pub struct MemoryItem {
     pub retired_recorded_at: Option<String>,
     pub replaced_by: Option<String>,
     pub updated_by: String,
+    #[serde(default)]
+    pub status: FactStatus,
+    #[serde(default)]
+    pub source_trust: SourceTrust,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,6 +277,30 @@ pub struct MergeOutcome {
     pub recorded_at: String,
     pub edges_rewired: usize,
     pub alias_added: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApproveOutcome {
+    pub id: String,
+    pub status: FactStatus,
+    pub conflicts: Vec<String>,
+    pub superseded_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RejectOutcome {
+    pub id: String,
+    pub status: FactStatus,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromoteOutcome {
+    pub old_id: String,
+    pub new_id: String,
+    pub from_scope: String,
+    pub to_scope: String,
+    pub promoted_at: String,
+    pub edges_rewired: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

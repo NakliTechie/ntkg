@@ -9,8 +9,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
 use ntkg::{
-    classify_error, CallerContext, ConflictPolicy, DetailLevel, MemoryEdge, NewMemoryItem, Ntkg,
-    RetrieveOptions,
+    classify_error, CallerContext, ConflictPolicy, DetailLevel, FactStatus, MemoryEdge,
+    NewMemoryItem, Ntkg, RetrieveOptions, SourceTrust,
 };
 
 #[derive(Parser)]
@@ -61,6 +61,38 @@ impl From<DetailArg> for DetailLevel {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum StatusArg {
+    Active,
+    Pending,
+}
+
+impl From<StatusArg> for FactStatus {
+    fn from(s: StatusArg) -> Self {
+        match s {
+            StatusArg::Active => FactStatus::Active,
+            StatusArg::Pending => FactStatus::Pending,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum TrustArg {
+    UserStated,
+    VerifiedSource,
+    ExternalExtract,
+}
+
+impl From<TrustArg> for SourceTrust {
+    fn from(t: TrustArg) -> Self {
+        match t {
+            TrustArg::UserStated => SourceTrust::UserStated,
+            TrustArg::VerifiedSource => SourceTrust::VerifiedSource,
+            TrustArg::ExternalExtract => SourceTrust::ExternalExtract,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum HookClient {
     Claude,
     Cursor,
@@ -85,6 +117,8 @@ enum Cmd {
         #[arg(long, default_value = "cli")] updated_by: String,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
         #[arg(long)] expected_active_id: Option<String>,
+        #[arg(long, value_enum, default_value_t = StatusArg::Active)] status: StatusArg,
+        #[arg(long, value_enum, default_value_t = TrustArg::UserStated)] source_trust: TrustArg,
     },
     /// Atomically supersede an existing fact.
     Supersede {
@@ -114,6 +148,24 @@ enum Cmd {
         #[arg(long)] into_id: String,
         #[arg(long)] merged_at: String,
         #[arg(long)] recorded_at: Option<String>,
+    },
+    /// Approve a pending fact, running contradiction policy and optional CAS guard.
+    Approve {
+        #[arg(long)] id: String,
+        #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+        #[arg(long)] expected_active_id: Option<String>,
+    },
+    /// Reject a pending fact while preserving an audit trail.
+    Reject {
+        #[arg(long)] id: String,
+    },
+    /// Atomically promote or transfer an active fact to a new scope (e.g. user:alice -> dept:eng -> company).
+    Promote {
+        #[arg(long)] id: String,
+        #[arg(long)] to_scope: String,
+        #[arg(long)] promoted_at: String,
+        #[arg(long)] recorded_at: Option<String>,
+        #[arg(long)] new_id: Option<String>,
     },
     /// Fetch a single fact by ID along with its edges.
     Get {
@@ -145,11 +197,12 @@ enum Cmd {
         #[arg(long)] recorded_at: String,
         #[arg(long)] replace: bool,
     },
-    /// Register a scoped alias/synonym.
+    /// Register a scoped alias/synonym with optional bi-temporal recorded_at.
     Alias {
         #[arg(long)] alias: String,
         #[arg(long)] canonical: String,
         #[arg(long, default_value = "company")] scope: String,
+        #[arg(long)] recorded_at: Option<String>,
     },
     /// Add a typed directed bi-temporal edge between two facts with optional provenance and qualifiers.
     Edge {
@@ -795,8 +848,10 @@ fn run(cli: Cli) -> Result<()> {
             updated_by,
             conflict_policy,
             expected_active_id,
+            status,
+            source_trust,
         } => {
-            let out = store.insert_checked_cas(
+            let out = store.insert_with_governance(
                 &NewMemoryItem {
                     id,
                     scope,
@@ -816,6 +871,8 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 conflict_policy.into(),
                 expected_active_id.as_deref(),
+                status.into(),
+                source_trust.into(),
             )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
@@ -873,6 +930,34 @@ fn run(cli: Cli) -> Result<()> {
             let out = store.merge(&from_id, &into_id, &merged_at, recorded_at.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
+        Cmd::Approve {
+            id,
+            conflict_policy,
+            expected_active_id,
+        } => {
+            let out = store.approve(&id, conflict_policy.into(), expected_active_id.as_deref())?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::Reject { id } => {
+            let out = store.reject(&id)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::Promote {
+            id,
+            to_scope,
+            promoted_at,
+            recorded_at,
+            new_id,
+        } => {
+            let out = store.promote(
+                &id,
+                &to_scope,
+                &promoted_at,
+                recorded_at.as_deref(),
+                new_id.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Cmd::Get { id } => {
             println!("{}", serde_json::to_string_pretty(&store.get(&id)?)?);
         }
@@ -919,8 +1004,9 @@ fn run(cli: Cli) -> Result<()> {
             alias,
             canonical,
             scope,
+            recorded_at,
         } => {
-            store.add_alias(&alias, &canonical, &scope)?;
+            store.add_alias_bitemporal(&alias, &canonical, &scope, recorded_at.as_deref())?;
             println!("{}", json!({ "ok": true }));
         }
         Cmd::Edge {

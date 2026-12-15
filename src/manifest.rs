@@ -7,6 +7,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "ntkg_supersede",
     "ntkg_retire",
     "ntkg_merge",
+    "ntkg_approve",
+    "ntkg_reject",
+    "ntkg_promote",
     "ntkg_get",
     "ntkg_history",
     "ntkg_list",
@@ -47,7 +50,9 @@ pub fn manifest() -> Value {
                         "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
                         "updated_by": { "type": "string" },
                         "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] },
-                        "expected_active_id": { "type": "string", "description": "Optimistic concurrency guard: require this exact active ID for (scope, category, subject_key) before writing" }
+                        "expected_active_id": { "type": "string", "description": "Optimistic concurrency guard: require this exact active ID for (scope, category, subject_key) before writing" },
+                        "status": { "type": "string", "enum": ["active", "pending"], "description": "Governance status: pending facts are held out of retrieval until approved (default: active)" },
+                        "source_trust": { "type": "string", "enum": ["user_stated", "verified_source", "external_extract"], "description": "Provenance trust level separating user-stated facts from untrusted external-text extracts (default: user_stated)" }
                     }
                 }
             },
@@ -90,6 +95,48 @@ pub fn manifest() -> Value {
                         "into_id": { "type": "string", "description": "Active canonical fact ID to keep" },
                         "merged_at": { "type": "string", "description": "Valid time YYYY-MM-DD" },
                         "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD" }
+                    }
+                }
+            },
+            {
+                "name": "ntkg_approve",
+                "cli": "approve",
+                "description": "Approve a pending fact, transitioning it to active while running contradiction policy and optional CAS guard.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] },
+                        "expected_active_id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "ntkg_reject",
+                "cli": "reject",
+                "description": "Reject a pending fact so it never enters active retrieval while keeping an audit trail.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["id"],
+                    "properties": {
+                        "id": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "ntkg_promote",
+                "cli": "promote",
+                "description": "Atomically promote or transfer an active fact to a new scope (e.g. user:alice -> dept:eng -> company), preserving provenance and rewiring edges.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["id", "to_scope", "promoted_at"],
+                    "properties": {
+                        "id": { "type": "string" },
+                        "to_scope": { "type": "string", "description": "Target scope: company | dept:<team> | user:<id>" },
+                        "promoted_at": { "type": "string", "description": "Valid time YYYY-MM-DD" },
+                        "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD" },
+                        "new_id": { "type": "string", "description": "Optional explicit ID for promoted fact" }
                     }
                 }
             },
@@ -164,14 +211,15 @@ pub fn manifest() -> Value {
             {
                 "name": "ntkg_alias",
                 "cli": "alias",
-                "description": "Register a scoped synonym/alias (e.g. pto -> annual leave) for deterministic query expansion.",
+                "description": "Register a scoped synonym/alias (e.g. pto -> annual leave) for deterministic query expansion with optional bi-temporal recorded_at.",
                 "inputSchema": {
                     "type": "object",
                     "required": ["alias", "canonical", "scope"],
                     "properties": {
                         "alias": { "type": "string" },
                         "canonical": { "type": "string" },
-                        "scope": { "type": "string" }
+                        "scope": { "type": "string" },
+                        "recorded_at": { "type": "string", "description": "Optional transaction time YYYY-MM-DD" }
                     }
                 }
             },

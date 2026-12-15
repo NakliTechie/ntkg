@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 //! `ntkg` — single-file bi-temporal knowledge graph and MCP core over SQLite + FTS5.
 //!
 //! Zero external servers, zero vector database required, removable AI by default:
@@ -30,11 +32,12 @@ pub use error::{classify_error, ErrorCode, NtkgError};
 pub use manifest::{manifest, TOOL_NAMES};
 pub use markdown::IngestMdReport;
 pub use types::{
-    AnswerableReport, CallerContext, ConflictGroup, ConflictPolicy, ConflictQueueReport,
-    DetailLevel, DiffReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, JsonlRecord,
-    ListResult, MemoryAlias, MemoryEdge, MemoryItem, MergeOutcome, NewMemoryItem, RelatedHit,
-    RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc,
-    SourceRecord, StoreStats,
+    AnswerableReport, ApproveOutcome, CallerContext, ConflictGroup, ConflictPolicy,
+    ConflictQueueReport, DetailLevel, DiffReport, FactStatus, HistoryReport, ImportReport,
+    InsertOutcome, ItemDetail, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem,
+    MergeOutcome, NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit, RetireOutcome,
+    RetrievalHit, RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc, SourceRecord,
+    SourceTrust, StoreStats,
 };
 
 const CONTROL: &[&str] = &[
@@ -58,7 +61,7 @@ const MAX_BOUNDED_LIMIT: usize = 200;
 
 const ITEM_COLS: &str = "id, scope, category, subject_key, title, body, source_doc_id, \
     source_quote, source_loc, effective_from, retired_at, recorded_at, retired_recorded_at, \
-    replaced_by, updated_by";
+    replaced_by, updated_by, status, source_trust";
 
 pub struct Ntkg {
     conn: Connection,
@@ -340,6 +343,8 @@ impl Ntkg {
                 retired_recorded_at TEXT,
                 replaced_by TEXT,
                 updated_by TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                source_trust TEXT NOT NULL DEFAULT 'user_stated',
                 access_count INTEGER NOT NULL DEFAULT 0,
                 last_accessed_at TEXT
             );
@@ -358,6 +363,9 @@ impl Ntkg {
                 alias_lower TEXT NOT NULL,
                 canonical TEXT NOT NULL,
                 scope TEXT NOT NULL,
+                recorded_at TEXT NOT NULL DEFAULT '0001-01-01',
+                retired_at TEXT,
+                retired_recorded_at TEXT,
                 PRIMARY KEY (alias_lower, scope)
             );
 
@@ -420,6 +428,43 @@ impl Ntkg {
         if !cols.contains("last_accessed_at") {
             self.conn
                 .execute("ALTER TABLE memory_items ADD COLUMN last_accessed_at TEXT", [])?;
+        }
+        if !cols.contains("status") {
+            self.conn.execute(
+                "ALTER TABLE memory_items ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
+                [],
+            )?;
+        }
+        if !cols.contains("source_trust") {
+            self.conn.execute(
+                "ALTER TABLE memory_items ADD COLUMN source_trust TEXT NOT NULL DEFAULT 'user_stated'",
+                [],
+            )?;
+        }
+
+        // Additive migration for bi-temporal columns on memory_aliases.
+        let mut acols = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(memory_aliases)")?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                acols.insert(row?);
+            }
+        }
+        if !acols.contains("recorded_at") {
+            self.conn.execute(
+                "ALTER TABLE memory_aliases ADD COLUMN recorded_at TEXT NOT NULL DEFAULT '0001-01-01'",
+                [],
+            )?;
+        }
+        if !acols.contains("retired_at") {
+            self.conn
+                .execute("ALTER TABLE memory_aliases ADD COLUMN retired_at TEXT", [])?;
+        }
+        if !acols.contains("retired_recorded_at") {
+            self.conn.execute(
+                "ALTER TABLE memory_aliases ADD COLUMN retired_recorded_at TEXT",
+                [],
+            )?;
         }
 
         // Additive migration for older databases lacking edge provenance or bi-temporal columns.
@@ -602,12 +647,28 @@ impl Ntkg {
     }
 
     pub fn add_alias(&self, alias: &str, canonical: &str, scope: &str) -> Result<()> {
+        self.add_alias_bitemporal(alias, canonical, scope, None)
+    }
+
+    /// Register a scoped alias/synonym with optional bi-temporal `recorded_at` date.
+    pub fn add_alias_bitemporal(
+        &self,
+        alias: &str,
+        canonical: &str,
+        scope: &str,
+        recorded_at: Option<&str>,
+    ) -> Result<()> {
         let a = sanitize(alias, "alias")?.to_lowercase();
         let c = sanitize(canonical, "canonical")?;
         let sc = normalize_scope(scope)?;
+        let rec = match recorded_at {
+            Some(r) if !r.trim().is_empty() => validate_date(r, "recorded_at")?,
+            _ => "0001-01-01".to_string(),
+        };
         self.conn.execute(
-            "INSERT OR REPLACE INTO memory_aliases (alias_lower, canonical, scope) VALUES (?1, ?2, ?3)",
-            params![a, c, sc],
+            "INSERT OR REPLACE INTO memory_aliases (alias_lower, canonical, scope, recorded_at, retired_at, retired_recorded_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
+            params![a, c, sc, rec],
         )?;
         Ok(())
     }
@@ -751,6 +812,34 @@ impl Ntkg {
         policy: ConflictPolicy,
         expected_active_id: Option<&str>,
     ) -> Result<InsertOutcome> {
+        self.insert_with_governance(
+            item,
+            policy,
+            expected_active_id,
+            FactStatus::Active,
+            SourceTrust::UserStated,
+        )
+    }
+
+    /// Insert a fact with explicit governance `status` (`Active` or `Pending`) and `source_trust`
+    /// (`UserStated`, `VerifiedSource`, or `ExternalExtract`). Pending facts are stored safely
+    /// without firing contradiction/supersede rules and stay hidden from retrieval until `approve`.
+    pub fn insert_with_governance(
+        &mut self,
+        item: &NewMemoryItem,
+        policy: ConflictPolicy,
+        expected_active_id: Option<&str>,
+        status: FactStatus,
+        trust: SourceTrust,
+    ) -> Result<InsertOutcome> {
+        if status == FactStatus::Rejected {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "cannot insert a fact directly with status `rejected`",
+                "Insert with `active` or `pending`, then call `ntkg reject` if needed.",
+            )
+            .into());
+        }
         let c = clean_new_item(item)?;
         let expected = match expected_active_id {
             Some(e) => Some(sanitize_id(e, "expected_active_id")?),
@@ -759,9 +848,312 @@ impl Ntkg {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = insert_checked_tx(&tx, &c, policy, expected.as_deref())?;
+        let outcome = if status == FactStatus::Pending {
+            verify_quote_against_source(
+                &tx,
+                c.source_doc_id.as_deref(),
+                c.source_quote.as_deref(),
+            )?;
+            tx.execute(
+                "INSERT INTO memory_items
+                    (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
+                     effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by,
+                     status, source_trust)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'pending', ?16)",
+                params![
+                    c.id, c.scope, c.category, c.subject_key, c.title, c.body,
+                    c.source_doc_id, c.source_quote, c.source_loc,
+                    c.effective_from, c.retired_at, c.recorded_at, c.retired_recorded_at, c.replaced_by,
+                    c.updated_by, trust.as_str()
+                ],
+            )?;
+            let rowid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+                params![rowid, c.title, c.body, c.category],
+            )?;
+            InsertOutcome {
+                item_id: c.id.clone(),
+                conflicts: Vec::new(),
+                superseded_ids: Vec::new(),
+            }
+        } else {
+            insert_checked_tx_with_trust(&tx, &c, policy, expected.as_deref(), trust)?
+        };
         tx.commit()?;
         Ok(outcome)
+    }
+
+    /// Approve a `pending` fact, transitioning it to `active` while running conflict policy and optional CAS guard.
+    pub fn approve(
+        &mut self,
+        id: &str,
+        policy: ConflictPolicy,
+        expected_active_id: Option<&str>,
+    ) -> Result<ApproveOutcome> {
+        let id = sanitize_id(id, "id")?;
+        let expected = match expected_active_id {
+            Some(e) => Some(sanitize_id(e, "expected_active_id")?),
+            None => None,
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, Option<String>, String, String, String)> = tx
+            .query_row(
+                "SELECT scope, category, subject_key, effective_from, recorded_at, status
+                   FROM memory_items WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let (scope, category, subject_key, effective_from, recorded_at, status) = match row {
+            None => {
+                return Err(NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot approve \"{id}\": fact not found"),
+                    "Verify the fact ID with `ntkg get` or `ntkg list`.",
+                )
+                .into());
+            }
+            Some(r) => r,
+        };
+        if status != "pending" {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("cannot approve \"{id}\": status is \"{status}\", expected \"pending\""),
+                "Only `pending` facts can be approved.",
+            )
+            .into());
+        }
+
+        let mut active_conflicts = Vec::new();
+        if let Some(ref key) = subject_key {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM memory_items
+                  WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
+                    AND status = 'active' AND retired_at IS NULL AND id != ?4
+                  ORDER BY effective_from, id",
+            )?;
+            for r in stmt.query_map(params![scope, category, key, id], |r| r.get::<_, String>(0))? {
+                active_conflicts.push(r?);
+            }
+        }
+        if let Some(ref exp) = expected {
+            if active_conflicts.len() != 1 || &active_conflicts[0] != exp {
+                return Err(NtkgError::new(
+                    ErrorCode::Conflict,
+                    format!(
+                        "expected_active_id mismatch on approve(\"{id}\"): expected [\"{exp}\"], found [{}]",
+                        active_conflicts.join(", ")
+                    ),
+                    "Re-read the active fact ID and retry approval with the current expected_active_id.",
+                )
+                .into());
+            }
+        }
+
+        let mut superseded_ids = Vec::new();
+        if !active_conflicts.is_empty() {
+            match policy {
+                ConflictPolicy::Reject => {
+                    return Err(NtkgError::new(
+                        ErrorCode::Conflict,
+                        format!(
+                            "cannot approve \"{id}\": active conflict(s) [{}] exist",
+                            active_conflicts.join(", ")
+                        ),
+                        "Approve with `--conflict-policy auto-supersede` or `warn`.",
+                    )
+                    .with_details(json!({ "active_conflicts": active_conflicts }))
+                    .into());
+                }
+                ConflictPolicy::Warn => {}
+                ConflictPolicy::AutoSupersede => {
+                    for old_id in &active_conflicts {
+                        tx.execute(
+                            "UPDATE memory_items
+                                SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3
+                              WHERE id = ?4 AND retired_at IS NULL",
+                            params![effective_from, recorded_at, id, old_id],
+                        )?;
+                        superseded_ids.push(old_id.clone());
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "UPDATE memory_items SET status = 'active' WHERE id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        let conflicts = if policy == ConflictPolicy::Warn {
+            active_conflicts
+        } else {
+            Vec::new()
+        };
+        Ok(ApproveOutcome {
+            id,
+            status: FactStatus::Active,
+            conflicts,
+            superseded_ids,
+        })
+    }
+
+    /// Reject a `pending` fact so it never enters active retrieval while keeping an audit record.
+    pub fn reject(&mut self, id: &str) -> Result<RejectOutcome> {
+        let id = sanitize_id(id, "id")?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM memory_items WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match status.as_deref() {
+            None => {
+                return Err(NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot reject \"{id}\": fact not found"),
+                    "Verify the fact ID with `ntkg get`.",
+                )
+                .into());
+            }
+            Some("pending") => {}
+            Some(other) => {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!("cannot reject \"{id}\": status is \"{other}\", expected \"pending\""),
+                    "Only `pending` facts can be rejected (use `ntkg retire` for active facts).",
+                )
+                .into());
+            }
+        }
+        tx.execute(
+            "UPDATE memory_items SET status = 'rejected' WHERE id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(RejectOutcome {
+            id,
+            status: FactStatus::Rejected,
+        })
+    }
+
+    /// Atomically promote or transfer an active fact to a new scope (e.g. `user:alice` -> `dept:eng`
+    /// -> `company`), retiring the old fact with `replaced_by = new_id` and rewiring edges.
+    pub fn promote(
+        &mut self,
+        id: &str,
+        to_scope: &str,
+        promoted_at: &str,
+        recorded_at: Option<&str>,
+        new_id: Option<&str>,
+    ) -> Result<PromoteOutcome> {
+        let old_id = sanitize_id(id, "id")?;
+        let to_scope = normalize_scope(to_scope)?;
+        let promoted_at = validate_date(promoted_at, "promoted_at")?;
+        let rec = match recorded_at {
+            Some(r) => validate_date(r, "recorded_at")?,
+            None => promoted_at.clone(),
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {ITEM_COLS} FROM memory_items WHERE id = ?1");
+        let item = tx
+            .query_row(&sql, params![old_id], row_to_item)
+            .optional()?
+            .ok_or_else(|| {
+                NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot promote \"{old_id}\": fact not found"),
+                    "Verify the fact ID with `ntkg get`.",
+                )
+            })?;
+        if item.retired_at.is_some() {
+            return Err(NtkgError::new(
+                ErrorCode::AlreadyRetired,
+                format!("cannot promote \"{old_id}\": fact is already retired"),
+                "Promote an active fact.",
+            )
+            .into());
+        }
+        if item.status != FactStatus::Active {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("cannot promote \"{old_id}\": status is \"{}\"", item.status.as_str()),
+                "Approve the pending fact before promoting it across scopes.",
+            )
+            .into());
+        }
+        if item.scope == to_scope {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("fact \"{old_id}\" is already in scope \"{to_scope}\""),
+                "Provide a different target scope.",
+            )
+            .into());
+        }
+
+        let scope_slug: String = to_scope
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let target_id = match new_id {
+            Some(n) => sanitize_id(n, "new_id")?,
+            None => format!("{old_id}-{scope_slug}"),
+        };
+
+        tx.execute(
+            "UPDATE memory_items
+                SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3
+              WHERE id = ?4 AND retired_at IS NULL",
+            params![promoted_at, rec, target_id, old_id],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_items
+                (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
+                 effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by,
+                 status, source_trust)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12, 'active', ?13)",
+            params![
+                target_id, to_scope, item.category, item.subject_key, item.title, item.body,
+                item.source_doc_id, item.source_quote, item.source_loc,
+                promoted_at, rec, item.updated_by, item.source_trust.as_str()
+            ],
+        )?;
+        let rowid = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+            params![rowid, item.title, item.body, item.category],
+        )?;
+
+        // Rewire outgoing and incoming edges to the promoted fact.
+        let mut edges_rewired = 0usize;
+        edges_rewired += tx.execute(
+            "UPDATE memory_edges SET from_id = ?1 WHERE from_id = ?2 AND to_id != ?1",
+            params![target_id, old_id],
+        )?;
+        edges_rewired += tx.execute(
+            "UPDATE memory_edges SET to_id = ?1 WHERE to_id = ?2 AND from_id != ?1",
+            params![target_id, old_id],
+        )?;
+
+        tx.commit()?;
+        Ok(PromoteOutcome {
+            old_id,
+            new_id: target_id,
+            from_scope: item.scope,
+            to_scope,
+            promoted_at,
+            edges_rewired,
+        })
     }
 
     pub fn supersede(&mut self, old_id: &str, replacement: &NewMemoryItem) -> Result<()> {
@@ -1730,9 +2122,15 @@ impl Ntkg {
         let mut aliases: HashMap<String, String> = HashMap::new();
         let mut astmt = self.conn.prepare_cached(
             "SELECT alias_lower, canonical FROM memory_aliases
-              WHERE scope = 'company' OR scope = ?1 OR scope = ?2",
+              WHERE (scope = 'company' OR scope = ?1 OR scope = ?2)
+                AND recorded_at <= ?3
+                AND (
+                    retired_at IS NULL
+                    OR retired_at > ?4
+                    OR (retired_recorded_at IS NOT NULL AND retired_recorded_at > ?3)
+                )",
         )?;
-        for row in astmt.query_map(params![dept_scope, user_scope], |r| {
+        for row in astmt.query_map(params![dept_scope, user_scope, known, as_of], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })? {
             let (k, v) = row?;
@@ -1797,6 +2195,7 @@ impl Ntkg {
                 "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                         m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                         m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                        m.status, m.source_trust,
                         f.score
                    FROM (
                        SELECT rowid, rank AS score
@@ -1806,7 +2205,8 @@ impl Ntkg {
                         LIMIT ?7
                    ) f
                    CROSS JOIN memory_items m ON m.rowid = f.rowid
-                  WHERE (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
+                  WHERE m.status = 'active'
+                    AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
                     AND (?8 IS NULL OR m.category = ?8)
                     AND m.recorded_at <= ?5
                     AND m.effective_from <= ?4
@@ -1834,7 +2234,7 @@ impl Ntkg {
                 |r| {
                     Ok(RetrievalHit {
                         item: row_to_item(r)?,
-                        bm25: r.get(15)?,
+                        bm25: r.get(17)?,
                     })
                 },
             )? {
@@ -1850,10 +2250,12 @@ impl Ntkg {
                     "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                             m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                             m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                            m.status, m.source_trust,
                             memory_fts.rank AS score
                        FROM memory_fts
                        CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
                       WHERE memory_fts MATCH ?1
+                        AND m.status = 'active'
                         AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
                         AND (?7 IS NULL OR m.category = ?7)
                         AND m.recorded_at <= ?5
@@ -1879,7 +2281,7 @@ impl Ntkg {
                     |r| {
                         Ok(RetrievalHit {
                             item: row_to_item(r)?,
-                            bm25: r.get(15)?,
+                            bm25: r.get(17)?,
                         })
                     },
                 )? {
@@ -1955,6 +2357,7 @@ impl Ntkg {
                FROM memory_fts
                CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
               WHERE memory_fts MATCH ?1
+                AND m.status = 'active'
                 AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
                 AND (?6 IS NULL OR m.category = ?6)
                 AND m.recorded_at <= ?5
@@ -2011,6 +2414,7 @@ impl Ntkg {
                            OR e.retired_at > ?2
                            OR (e.retired_recorded_at IS NOT NULL AND e.retired_recorded_at > ?3)
                        )
+                       AND m.status = 'active'
                        AND (m.scope = 'company' OR m.scope = ?4 OR m.scope = ?5)
                        AND m.recorded_at <= ?3
                        AND m.effective_from <= ?2
@@ -2023,7 +2427,8 @@ impl Ntkg {
                 SELECT w.depth, w.rel_path,
                        m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                       m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by
+                       m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                       m.status, m.source_trust
                   FROM walk w
                   JOIN memory_items m ON m.id = w.node_id
                  WHERE w.depth > 0
@@ -2223,10 +2628,12 @@ impl Ntkg {
             "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                     m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                     m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                    m.status, m.source_trust,
                     e.scale, e.vec
                FROM memory_embeddings e
                JOIN memory_items m ON m.id = e.item_id
               WHERE e.dim = ?1
+                AND m.status = 'active'
                 AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
                 AND (?7 IS NULL OR m.category = ?7)
                 AND m.recorded_at <= ?5
@@ -2243,8 +2650,8 @@ impl Ntkg {
             params![dim, dept_scope, user_scope, as_of_v, known, 0i64, cat_filter],
             |r| {
                 let item = row_to_item(r)?;
-                let scale: f64 = r.get(15)?;
-                let blob: Vec<u8> = r.get(16)?;
+                let scale: f64 = r.get(17)?;
+                let blob: Vec<u8> = r.get(18)?;
                 Ok((item, scale, blob))
             },
         )? {
@@ -2370,7 +2777,32 @@ impl Ntkg {
                     }
                 };
                 let expected = args.get("expected_active_id").and_then(Value::as_str);
-                let out = self.insert_checked_cas(&item, policy, expected)?;
+                let status = match args.get("status").and_then(Value::as_str) {
+                    None | Some("active") => FactStatus::Active,
+                    Some("pending") => FactStatus::Pending,
+                    Some(other) => {
+                        return Err(NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("invalid status \"{other}\""),
+                            "Use \"active\" or \"pending\".",
+                        )
+                        .into());
+                    }
+                };
+                let trust = match args.get("source_trust").and_then(Value::as_str) {
+                    None | Some("user_stated") => SourceTrust::UserStated,
+                    Some("verified_source") => SourceTrust::VerifiedSource,
+                    Some("external_extract") => SourceTrust::ExternalExtract,
+                    Some(other) => {
+                        return Err(NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("invalid source_trust \"{other}\""),
+                            "Use \"user_stated\", \"verified_source\", or \"external_extract\".",
+                        )
+                        .into());
+                    }
+                };
+                let out = self.insert_with_governance(&item, policy, expected, status, trust)?;
                 Ok(serde_json::to_value(out)?)
             }
             "ntkg_supersede" => {
@@ -2406,6 +2838,38 @@ impl Ntkg {
                 let recorded_at = args.get("recorded_at").and_then(Value::as_str);
                 let out = self.merge(from_id, into_id, merged_at, recorded_at)?;
                 Ok(serde_json::to_value(out)?)
+            }
+            "ntkg_approve" => {
+                let id = require_str(args, "id")?;
+                let policy = match args.get("conflict_policy").and_then(Value::as_str) {
+                    None | Some("warn") => ConflictPolicy::Warn,
+                    Some("reject") => ConflictPolicy::Reject,
+                    Some("auto_supersede") => ConflictPolicy::AutoSupersede,
+                    Some(other) => {
+                        return Err(NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("invalid conflict_policy \"{other}\""),
+                            "Use one of: \"reject\", \"warn\", or \"auto_supersede\".",
+                        )
+                        .into());
+                    }
+                };
+                let expected = args.get("expected_active_id").and_then(Value::as_str);
+                Ok(serde_json::to_value(self.approve(id, policy, expected)?)?)
+            }
+            "ntkg_reject" => {
+                let id = require_str(args, "id")?;
+                Ok(serde_json::to_value(self.reject(id)?)?)
+            }
+            "ntkg_promote" => {
+                let id = require_str(args, "id")?;
+                let to_scope = require_str(args, "to_scope")?;
+                let promoted_at = require_str(args, "promoted_at")?;
+                let recorded_at = args.get("recorded_at").and_then(Value::as_str);
+                let new_id = args.get("new_id").and_then(Value::as_str);
+                Ok(serde_json::to_value(
+                    self.promote(id, to_scope, promoted_at, recorded_at, new_id)?,
+                )?)
             }
             "ntkg_get" => {
                 let id = require_str(args, "id")?;
@@ -2447,7 +2911,8 @@ impl Ntkg {
                 let alias = require_str(args, "alias")?;
                 let canonical = require_str(args, "canonical")?;
                 let scope = require_str(args, "scope")?;
-                self.add_alias(alias, canonical, scope)?;
+                let recorded_at = args.get("recorded_at").and_then(Value::as_str);
+                self.add_alias_bitemporal(alias, canonical, scope, recorded_at)?;
                 Ok(json!({ "ok": true }))
             }
             "ntkg_edge" => {
@@ -2612,6 +3077,16 @@ fn insert_checked_tx(
     policy: ConflictPolicy,
     expected_active_id: Option<&str>,
 ) -> Result<InsertOutcome> {
+    insert_checked_tx_with_trust(tx, c, policy, expected_active_id, SourceTrust::UserStated)
+}
+
+fn insert_checked_tx_with_trust(
+    tx: &rusqlite::Transaction<'_>,
+    c: &CleanItem,
+    policy: ConflictPolicy,
+    expected_active_id: Option<&str>,
+    trust: SourceTrust,
+) -> Result<InsertOutcome> {
     verify_quote_against_source(tx, c.source_doc_id.as_deref(), c.source_quote.as_deref())?;
 
     let mut active_conflicts = Vec::new();
@@ -2620,7 +3095,7 @@ fn insert_checked_tx(
             let mut stmt = tx.prepare(
                 "SELECT id FROM memory_items
                   WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
-                    AND retired_at IS NULL AND id != ?4
+                    AND status = 'active' AND retired_at IS NULL AND id != ?4
                   ORDER BY effective_from, id",
             )?;
             for row in stmt.query_map(params![c.scope, c.category, key, c.id], |r| {
@@ -2688,13 +3163,14 @@ fn insert_checked_tx(
     tx.execute(
         "INSERT INTO memory_items
             (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
-             effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by,
+             status, source_trust)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'active', ?16)",
         params![
             c.id, c.scope, c.category, c.subject_key, c.title, c.body,
             c.source_doc_id, c.source_quote, c.source_loc,
             c.effective_from, c.retired_at, c.recorded_at, c.retired_recorded_at, c.replaced_by,
-            c.updated_by
+            c.updated_by, trust.as_str()
         ],
     )?;
     let rowid = tx.last_insert_rowid();
@@ -2736,6 +3212,8 @@ fn row_to_item_offset(r: &rusqlite::Row<'_>, o: usize) -> rusqlite::Result<Memor
         retired_recorded_at: r.get(o + 12)?,
         replaced_by: r.get(o + 13)?,
         updated_by: r.get(o + 14)?,
+        status: FactStatus::from_db(&r.get::<_, String>(o + 15)?),
+        source_trust: SourceTrust::from_db(&r.get::<_, String>(o + 16)?),
     })
 }
 
@@ -2782,6 +3260,7 @@ fn empty_result(
 }
 
 fn format_provenance(item: &MemoryItem) -> String {
+    let mut out = String::new();
     let mut parts = Vec::new();
     if let Some(ref doc) = item.source_doc_id {
         parts.push(doc.as_str());
@@ -2789,11 +3268,13 @@ fn format_provenance(item: &MemoryItem) -> String {
     if let Some(ref loc) = item.source_loc {
         parts.push(loc.as_str());
     }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" | src:{}", parts.join("@"))
+    if !parts.is_empty() {
+        out.push_str(&format!(" | src:{}", parts.join("@")));
     }
+    if item.source_trust != SourceTrust::UserStated {
+        out.push_str(&format!(" | trust:{}", item.source_trust.as_str()));
+    }
+    out
 }
 
 fn format_prompt_context(

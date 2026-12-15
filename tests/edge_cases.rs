@@ -912,7 +912,7 @@ fn e68_cli_manifest_outputs_valid_json_with_14_tools_and_version() {
     assert!(out.status.success());
     let m: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(m["name"], "ntkg");
-    assert_eq!(m["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(m["tools"].as_array().unwrap().len(), 18);
 }
 
 #[test]
@@ -1881,4 +1881,141 @@ fn e103_hybrid_offline_fallback_and_rrf_fusion() {
         )
         .unwrap();
     assert_eq!(hybrid.hits[0].item.id, "b");
+}
+
+#[test]
+fn e104_pending_status_hidden_until_approved_or_rejected() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("pol-v1", "company", "hr", Some("pto"), "PTO Policy", "18 days annual leave.", "2026-01-01")).unwrap();
+
+    // Agent proposes an update as `pending` — must not overwrite v1 or appear in retrieve
+    s.insert_with_governance(
+        &item("pol-v2", "company", "hr", Some("pto"), "PTO Policy", "25 days annual leave.", "2026-03-01"),
+        ConflictPolicy::Reject,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    let r_before = s.retrieve("25 days annual leave", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(!r_before.hits.iter().any(|h| h.item.id == "pol-v2"));
+
+    // Approving with Reject fails on active conflict; AutoSupersede succeeds and retires v1
+    assert_eq!(
+        classify_error(&s.approve("pol-v2", ConflictPolicy::Reject, None).unwrap_err()).code,
+        ErrorCode::Conflict
+    );
+    let app = s.approve("pol-v2", ConflictPolicy::AutoSupersede, Some("pol-v1")).unwrap();
+    assert_eq!(app.status, ntkg::FactStatus::Active);
+    assert_eq!(app.superseded_ids, vec!["pol-v1"]);
+
+    let r_after = s.retrieve("25 days annual leave", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert_eq!(r_after.hits[0].item.id, "pol-v2");
+    assert!(r_after.prompt_context.contains("trust:external_extract"));
+
+    // Pending fact rejected stays hidden forever
+    s.insert_with_governance(
+        &item("pol-bad", "company", "hr", None, "Bogus Bonus", "Free yachts for everyone.", "2026-04-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    let rej = s.reject("pol-bad").unwrap();
+    assert_eq!(rej.status, ntkg::FactStatus::Rejected);
+    let r_rej = s.retrieve("free yachts", CallerContext::default(), "2026-06-01", 5).unwrap();
+    assert!(!r_rej.answerable);
+}
+
+#[test]
+fn e105_bitemporal_alias_respects_known_as_of() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("f1", "company", "eng", None, "Kubernetes Ingress", "Routes HTTP traffic.", "2026-01-01")).unwrap();
+    s.add_alias_bitemporal("k8s-gw", "kubernetes ingress", "company", Some("2026-03-01")).unwrap();
+
+    // Before alias was recorded (known_as_of = 2026-02-01), alias does not expand
+    let before = s
+        .retrieve_bitemporal("k8s-gw", CallerContext::default(), "2026-06-01", Some("2026-02-01"), 0, 5, None)
+        .unwrap();
+    assert!(before.expanded_aliases.is_empty());
+
+    // On/after alias recorded_at, alias expands cleanly
+    let after = s
+        .retrieve_bitemporal("k8s-gw", CallerContext::default(), "2026-06-01", Some("2026-03-05"), 0, 5, None)
+        .unwrap();
+    assert_eq!(after.hits[0].item.id, "f1");
+    assert_eq!(after.expanded_aliases.len(), 1);
+}
+
+#[test]
+fn e106_promote_transfers_scope_preserves_provenance_and_rewires_edges() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut draft = item("note-1", "user:alice", "eng", None, "Zero-Downtime Migration", "Always run dual-write before switching reads.", "2026-01-01");
+    draft.source_doc_id = Some("rfc-internal".into());
+    draft.source_loc = Some("line:12".into());
+    s.insert_with_governance(&draft, ConflictPolicy::Warn, None, ntkg::FactStatus::Active, ntkg::SourceTrust::VerifiedSource).unwrap();
+    s.insert(&item("runbook-1", "company", "eng", None, "Release Checklist", "Check migration steps.", "2026-01-01")).unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "runbook-1".into(),
+        rel_type: "REQUIRES".into(),
+        to_id: "note-1".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-01-01".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    }).unwrap();
+
+    // Promote user:alice -> company
+    let out = s.promote("note-1", "company", "2026-02-01", None, Some("note-1-co")).unwrap();
+    assert_eq!(out.from_scope, "user:alice");
+    assert_eq!(out.to_scope, "company");
+    assert_eq!(out.edges_rewired, 1);
+
+    // Bob (not Alice) can now retrieve the promoted company fact with preserved provenance and trust
+    let r = s
+        .retrieve("dual-write switching reads", CallerContext { team: None, user: Some("bob"), category: None }, "2026-03-01", 5)
+        .unwrap();
+    assert_eq!(r.hits[0].item.id, "note-1-co");
+    assert_eq!(r.hits[0].item.source_doc_id.as_deref(), Some("rfc-internal"));
+    assert_eq!(r.hits[0].item.source_trust, ntkg::SourceTrust::VerifiedSource);
+    assert!(r.prompt_context.contains("trust:verified_source"));
+
+    // Incoming edge from runbook-1 now points to note-1-co
+    let detail = s.get("note-1-co").unwrap();
+    assert_eq!(detail.incoming_edges.len(), 1);
+    assert_eq!(detail.incoming_edges[0].from_id, "runbook-1");
+}
+
+#[test]
+fn e107_mcp_governance_approve_reject_promote_end_to_end() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.dispatch_tool(
+        "ntkg_insert",
+        &serde_json::json!({
+            "id": "p1",
+            "scope": "user:alice",
+            "category": "ops",
+            "title": "Pager Escalation",
+            "body": "Escalate sev1 to backup after 10 minutes.",
+            "effective_from": "2026-01-01",
+            "updated_by": "agent",
+            "status": "pending",
+            "source_trust": "external_extract"
+        }),
+    )
+    .unwrap();
+    let app = s.dispatch_tool("ntkg_approve", &serde_json::json!({ "id": "p1" })).unwrap();
+    assert_eq!(app["status"], "active");
+
+    let pro = s
+        .dispatch_tool(
+            "ntkg_promote",
+            &serde_json::json!({ "id": "p1", "to_scope": "company", "promoted_at": "2026-02-01" }),
+        )
+        .unwrap();
+    assert_eq!(pro["to_scope"], "company");
 }
