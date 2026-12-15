@@ -15,6 +15,21 @@ use serde::{Deserialize, Serialize};
 use crate::{ConflictPolicy, MemoryEdge, NewMemoryItem, Ntkg};
 
 const SKIP_DIRS: &[&str] = &[".git", ".obsidian", ".trash", "node_modules", "target"];
+const MAX_SECTIONS_PER_DOC: usize = 80;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OkfExportReport {
+    pub files_written: usize,
+    pub edges_exported: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OkfImportReport {
+    pub files_scanned: usize,
+    pub items_imported: usize,
+    pub aliases_imported: usize,
+    pub edges_imported: usize,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IngestMdReport {
@@ -56,6 +71,8 @@ struct Section {
     body: String,
     quote: String,
     line_no: usize,
+    byte_start: usize,
+    byte_end: usize,
     is_root: bool,
 }
 
@@ -178,7 +195,18 @@ fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
     let stem_lower = stem.to_lowercase();
     let base_id = format!("md-{}", slugify(rel.trim_end_matches(".md")));
 
-    let lines: Vec<&str> = content.lines().collect();
+    // Precompute exact UTF-8 byte ranges for every line in `content`.
+    let mut lines: Vec<&str> = Vec::new();
+    let mut line_spans: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    for raw_line in content.split('\n') {
+        let end = pos + raw_line.len();
+        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        lines.push(clean);
+        line_spans.push((pos, pos + clean.len()));
+        pos = end + 1;
+    }
+
     let (fm, body_start) = parse_frontmatter(&lines);
     let doc_title = fm.title.clone().unwrap_or_else(|| stem.clone());
     let wikilinks = extract_wikilinks(&content);
@@ -186,6 +214,8 @@ fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
     let mut sections: Vec<Section> = Vec::new();
     let mut cur_title = doc_title.clone();
     let mut cur_line_no = body_start + 1;
+    let mut cur_byte_start = line_spans.get(body_start).map(|s| s.0).unwrap_or(0);
+    let mut cur_byte_end = cur_byte_start;
     let mut cur_lines: Vec<&str> = Vec::new();
     let mut sec_idx = 0usize;
 
@@ -194,7 +224,13 @@ fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
                  sec_idx: &mut usize,
                  title: &str,
                  line_no: usize,
+                 byte_start: usize,
+                 byte_end: usize,
                  buf: &mut Vec<&str>| {
+        if sections.len() >= MAX_SECTIONS_PER_DOC {
+            buf.clear();
+            return;
+        }
         let body_joined = buf.join("\n").trim().to_string();
         if body_joined.is_empty() {
             buf.clear();
@@ -219,13 +255,17 @@ fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
             body: body_joined,
             quote,
             line_no,
+            byte_start,
+            byte_end: byte_end.max(byte_start),
             is_root,
         });
         buf.clear();
     };
 
     for (offset, &line) in lines[body_start..].iter().enumerate() {
-        let abs_line = body_start + offset + 1;
+        let abs_idx = body_start + offset;
+        let abs_line = abs_idx + 1;
+        let (ls, le) = line_spans[abs_idx];
         let trimmed = line.trim();
         if let Some(h) = trimmed
             .strip_prefix("## ")
@@ -237,13 +277,21 @@ fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
                 &mut sec_idx,
                 &cur_title,
                 cur_line_no,
+                cur_byte_start,
+                cur_byte_end,
                 &mut cur_lines,
             );
             cur_title = h.trim().to_string();
             cur_line_no = abs_line;
+            cur_byte_start = ls;
+            cur_byte_end = le;
         } else {
             if cur_lines.is_empty() && !trimmed.is_empty() {
                 cur_line_no = abs_line;
+                cur_byte_start = ls;
+            }
+            if !trimmed.is_empty() {
+                cur_byte_end = le;
             }
             cur_lines.push(line);
         }
@@ -254,6 +302,8 @@ fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
         &mut sec_idx,
         &cur_title,
         cur_line_no,
+        cur_byte_start,
+        cur_byte_end,
         &mut cur_lines,
     );
 
@@ -391,7 +441,10 @@ impl Ntkg {
                     body: sec.body.clone(),
                     source_doc_id: Some(pf.rel_path.clone()),
                     source_quote: Some(sec.quote.clone()),
-                    source_loc: Some(format!("line:{}", sec.line_no)),
+                    source_loc: Some(format!(
+                        "line:{};byte:{}-{}",
+                        sec.line_no, sec.byte_start, sec.byte_end
+                    )),
                     effective_from: eff.clone(),
                     recorded_at: Some(rec.clone()),
                     retired_at: None,
@@ -405,6 +458,22 @@ impl Ntkg {
                 rep.superseded_ids.extend(out.superseded_ids);
             }
             pf.root_item_id = pf.sections[0].id.clone();
+            // Link child Source Sections to the root Source Document card (2-level outline).
+            for sec in pf.sections.iter().skip(1) {
+                self.add_edge(&MemoryEdge {
+                    from_id: pf.root_item_id.clone(),
+                    rel_type: "HAS_SECTION".into(),
+                    to_id: sec.id.clone(),
+                    effective_from: eff.clone(),
+                    retired_at: None,
+                    recorded_at: Some(rec.clone()),
+                    retired_recorded_at: None,
+                    source_doc_id: Some(pf.rel_path.clone()),
+                    source_quote: None,
+                    qualifiers: None,
+                })?;
+                rep.edges_created += 1;
+            }
             stem_to_id.insert(pf.stem_lower.clone(), pf.root_item_id.clone());
             let rel_no_ext = pf.rel_path.trim_end_matches(".md").to_lowercase();
             stem_to_id.insert(rel_no_ext, pf.root_item_id.clone());
@@ -441,6 +510,217 @@ impl Ntkg {
             }
         }
 
+        Ok(rep)
+    }
+
+    /// Export active facts and their outgoing edges as an Open Knowledge Format (`OKF v0.3`)
+    /// Markdown + YAML frontmatter bundle directory.
+    pub fn export_okf_dir(&self, dir: &Path) -> Result<OkfExportReport> {
+        fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        let mut rep = OkfExportReport::default();
+        let mut offset = 0usize;
+        let mut all_items = Vec::new();
+        loop {
+            let page = self.list(None, None, false, 200, offset)?;
+            let n = page.items.len();
+            all_items.extend(page.items);
+            if !page.truncated || n == 0 {
+                break;
+            }
+            offset += n;
+        }
+
+        for item in &all_items {
+            let detail = self.get(&item.id)?;
+            let cat_dir = dir.join(slugify(&item.category));
+            fs::create_dir_all(&cat_dir)?;
+            let file_path = cat_dir.join(format!("{}.md", slugify(&item.id)));
+
+            let mut out = String::new();
+            out.push_str("---\n");
+            out.push_str("okf_version: \"0.3\"\n");
+            out.push_str(&format!("id: {}\n", item.id));
+            out.push_str(&format!("title: \"{}\"\n", item.title.replace('"', "\\\"")));
+            out.push_str(&format!("scope: {}\n", item.scope));
+            out.push_str(&format!("category: {}\n", item.category));
+            if let Some(ref sk) = item.subject_key {
+                out.push_str(&format!("subject_key: {sk}\n"));
+            }
+            out.push_str(&format!("effective_from: {}\n", item.effective_from));
+            out.push_str(&format!("recorded_at: {}\n", item.recorded_at));
+            if let Some(ref sd) = item.source_doc_id {
+                out.push_str(&format!("source_doc_id: {sd}\n"));
+            }
+            if let Some(ref sl) = item.source_loc {
+                out.push_str(&format!("source_loc: {sl}\n"));
+            }
+            out.push_str(&format!("source_trust: {}\n", item.source_trust.as_str()));
+            if !detail.outgoing_edges.is_empty() {
+                let links: Vec<String> = detail
+                    .outgoing_edges
+                    .iter()
+                    .map(|e| format!("{}:{}", e.rel_type, e.to_id))
+                    .collect();
+                rep.edges_exported += links.len();
+                out.push_str(&format!("links: [{}]\n", links.join(", ")));
+            }
+            out.push_str("---\n\n");
+            out.push_str(&item.body);
+            out.push('\n');
+            fs::write(&file_path, out)?;
+            rep.files_written += 1;
+        }
+
+        let manifest = format!(
+            "okf_version: \"0.3\"\ngenerator: \"ntkg\"\nexported_items: {}\nexported_edges: {}\n",
+            rep.files_written, rep.edges_exported
+        );
+        fs::write(dir.join("okf.yaml"), manifest)?;
+        Ok(rep)
+    }
+
+    /// Deterministically import an Open Knowledge Format (`OKF v0.3`) Markdown + YAML directory
+    /// with zero LLM calls.
+    pub fn import_okf_dir(&mut self, dir: &Path, policy: ConflictPolicy) -> Result<OkfImportReport> {
+        let mut files = Vec::new();
+        collect_md_files(dir, &mut files)?;
+        let mut rep = OkfImportReport {
+            files_scanned: files.len(),
+            ..Default::default()
+        };
+        let mut pending_edges: Vec<(String, String, String, String)> = Vec::new();
+
+        for path in &files {
+            let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+            let lines: Vec<&str> = raw.lines().collect();
+            let mut id = None;
+            let mut title = None;
+            let mut scope = "company".to_string();
+            let mut category = "docs".to_string();
+            let mut subject_key = None;
+            let mut effective_from = "2026-01-01".to_string();
+            let mut recorded_at = None;
+            let mut source_doc_id = None;
+            let mut source_loc = None;
+            let mut source_trust = crate::SourceTrust::UserStated;
+            let mut aliases: Vec<String> = Vec::new();
+            let mut links: Vec<String> = Vec::new();
+            let mut body_start = 0usize;
+
+            if lines.first().map(|l| l.trim()) == Some("---") {
+                if let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") {
+                    let end_line = end_idx + 1;
+                    body_start = end_line + 1;
+                    for l in &lines[1..end_line] {
+                        let Some((k, v)) = l.trim().split_once(':') else {
+                            continue;
+                        };
+                        let key = k.trim().to_lowercase();
+                        let val = v
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .replace("\\\"", "\"");
+                        if val.is_empty() {
+                            continue;
+                        }
+                        match key.as_str() {
+                            "id" => id = Some(val),
+                            "title" => title = Some(val),
+                            "scope" => scope = val,
+                            "category" => category = val,
+                            "subject_key" => subject_key = Some(val),
+                            "effective_from" | "date" => effective_from = val,
+                            "recorded_at" => recorded_at = Some(val),
+                            "source_doc_id" => source_doc_id = Some(val),
+                            "source_loc" => source_loc = Some(val),
+                            "source_trust" => source_trust = crate::SourceTrust::from_db(&val),
+                            "aliases" => {
+                                let inner = val.trim_start_matches('[').trim_end_matches(']');
+                                for part in inner.split(',') {
+                                    let p = part.trim().trim_matches('"').trim_matches('\'');
+                                    if !p.is_empty() {
+                                        aliases.push(p.to_string());
+                                    }
+                                }
+                            }
+                            "links" => {
+                                let inner = val.trim_start_matches('[').trim_end_matches(']');
+                                for part in inner.split(',') {
+                                    let p = part.trim().trim_matches('"').trim_matches('\'');
+                                    if !p.is_empty() {
+                                        links.push(p.to_string());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let body = lines[body_start..].join("\n").trim().to_string();
+            if body.is_empty() {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("okf-item");
+            let item_id = id.unwrap_or_else(|| format!("okf-{}", slugify(stem)));
+            let item_title = title.unwrap_or_else(|| stem.to_string());
+
+            let item = NewMemoryItem {
+                id: item_id.clone(),
+                scope: scope.clone(),
+                category,
+                subject_key,
+                title: item_title.clone(),
+                body,
+                source_doc_id,
+                source_quote: None,
+                source_loc,
+                effective_from: effective_from.clone(),
+                recorded_at: recorded_at.clone(),
+                retired_at: None,
+                retired_recorded_at: None,
+                replaced_by: None,
+                updated_by: "import-okf".into(),
+            };
+            self.insert_with_governance(&item, policy, None, crate::FactStatus::Active, source_trust)?;
+            rep.items_imported += 1;
+
+            for a in aliases {
+                self.add_alias(&a, &item_title, &scope)?;
+                rep.aliases_imported += 1;
+            }
+            for link in links {
+                if let Some((rel, to_id)) = link.split_once(':') {
+                    pending_edges.push((
+                        item_id.clone(),
+                        rel.trim().to_string(),
+                        to_id.trim().to_string(),
+                        effective_from.clone(),
+                    ));
+                }
+            }
+        }
+
+        for (from_id, rel_type, to_id, effective_from) in pending_edges {
+            self.add_edge(&MemoryEdge {
+                from_id,
+                rel_type,
+                to_id,
+                effective_from: effective_from.clone(),
+                retired_at: None,
+                recorded_at: Some(effective_from),
+                retired_recorded_at: None,
+                source_doc_id: None,
+                source_quote: None,
+                qualifiers: None,
+            })?;
+            rep.edges_imported += 1;
+        }
         Ok(rep)
     }
 }

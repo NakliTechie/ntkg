@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 pub use error::{classify_error, ErrorCode, NtkgError};
 pub use manifest::{manifest, TOOL_NAMES};
-pub use markdown::IngestMdReport;
+pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
 pub use types::{
     AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
     ConflictQueueReport, DetailLevel, DiffReport, FactStatus, HistoryReport, ImportReport,

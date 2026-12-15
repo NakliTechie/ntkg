@@ -291,6 +291,15 @@ enum Cmd {
         /// Comma-separated allowed edge rel_types for outgoing edges from this category.
         #[arg(long)] allowed_rel_types: Option<String>,
     },
+    /// Export active facts and edges as an Open Knowledge Format (OKF v0.3) Markdown + YAML directory.
+    ExportOkf {
+        dir: PathBuf,
+    },
+    /// Deterministically import an Open Knowledge Format (OKF v0.3) Markdown + YAML directory.
+    ImportOkf {
+        dir: PathBuf,
+        #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+    },
     /// Print canonical JSON tool manifest.
     Manifest,
     /// Run a reproducible ingest + query benchmark (deletes temp DB on exit).
@@ -1225,6 +1234,17 @@ fn run(cli: Cli) -> Result<()> {
             };
             store.set_category_rule(&rule)?;
             println!("{}", serde_json::to_string_pretty(&rule)?);
+        }
+        Cmd::ExportOkf { dir } => {
+            let rep = store.export_okf_dir(&dir)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Cmd::ImportOkf {
+            dir,
+            conflict_policy,
+        } => {
+            let rep = store.import_okf_dir(&dir, conflict_policy.into())?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Mcp {
             lock_team,

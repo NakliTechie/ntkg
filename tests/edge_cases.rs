@@ -2114,3 +2114,84 @@ fn e110_stats_reports_pending_superseded_and_compaction_ratio() {
     assert_eq!(st.superseded_items, 1);
     assert!((st.compaction_ratio - 0.3333).abs() < 0.001);
 }
+
+#[test]
+fn e111_ingest_md_two_level_outline_and_canonical_byte_ranges() {
+    let td = TempDir::new("md-bytes");
+    let vault = td.path.join("vault");
+    std::fs::create_dir_all(&vault).unwrap();
+    let raw = "# Root Doc\nRoot overview paragraph.\n\n## Child Section\nChild details about TLS certificates.\n";
+    std::fs::write(vault.join("tls.md"), raw).unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let rep = s
+        .ingest_markdown_dir(&vault, "company", "sec", "2026-01-01", ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.items_ingested, 2);
+    assert_eq!(rep.edges_created, 1);
+
+    let root = s.get("md-tls").unwrap();
+    assert_eq!(root.outgoing_edges.len(), 1);
+    assert_eq!(root.outgoing_edges[0].rel_type, "HAS_SECTION");
+    assert_eq!(root.outgoing_edges[0].to_id, "md-tls-s1");
+
+    let child = s.get("md-tls-s1").unwrap();
+    let loc = child.item.source_loc.as_deref().unwrap();
+    assert!(loc.contains(";byte:"));
+    let byte_part = loc.split(";byte:").nth(1).unwrap();
+    let (bs, be): (usize, usize) = {
+        let mut sp = byte_part.split('-');
+        (
+            sp.next().unwrap().parse().unwrap(),
+            sp.next().unwrap().parse().unwrap(),
+        )
+    };
+    let slice = &raw[bs..be];
+    assert!(slice.contains("Child details about TLS certificates."));
+}
+
+#[test]
+fn e112_okf_v03_export_import_roundtrip() {
+    let td = TempDir::new("okf-rt");
+    let bundle = td.path.join("okf-bundle");
+
+    let mut s1 = Ntkg::open_in_memory().unwrap();
+    s1.insert_with_governance(
+        &item("okf-a", "company", "ops", Some("sla"), "Uptime SLA", "99.95% monthly uptime guarantee.", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Active,
+        ntkg::SourceTrust::VerifiedSource,
+    )
+    .unwrap();
+    s1.insert(&item("okf-b", "company", "ops", None, "Status Page", "Published at status.example.com.", "2026-01-01")).unwrap();
+    s1.add_edge(&MemoryEdge {
+        from_id: "okf-a".into(),
+        rel_type: "REPORTED_AT".into(),
+        to_id: "okf-b".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+
+    let exp = s1.export_okf_dir(&bundle).unwrap();
+    assert_eq!(exp.files_written, 2);
+    assert_eq!(exp.edges_exported, 1);
+    assert!(bundle.join("okf.yaml").exists());
+
+    let mut s2 = Ntkg::open_in_memory().unwrap();
+    let imp = s2.import_okf_dir(&bundle, ConflictPolicy::Warn).unwrap();
+    assert_eq!(imp.items_imported, 2);
+    assert_eq!(imp.edges_imported, 1);
+
+    let got = s2.get("okf-a").unwrap();
+    assert_eq!(got.item.source_trust, ntkg::SourceTrust::VerifiedSource);
+    assert_eq!(got.outgoing_edges.len(), 1);
+    assert_eq!(got.outgoing_edges[0].rel_type, "REPORTED_AT");
+    assert_eq!(got.outgoing_edges[0].to_id, "okf-b");
+}
