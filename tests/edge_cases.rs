@@ -2019,3 +2019,98 @@ fn e107_mcp_governance_approve_reject_promote_end_to_end() {
         .unwrap();
     assert_eq!(pro["to_scope"], "company");
 }
+
+#[test]
+fn e108_category_rule_enforces_required_fields_and_leaves_others_freeform() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.set_category_rule(&ntkg::CategoryRule {
+        category: "policy".into(),
+        require_subject_key: true,
+        require_source_doc: true,
+        require_source_quote: false,
+        allowed_rel_types: None,
+    })
+    .unwrap();
+
+    // Missing subject_key fails closed
+    let bad1 = item("p1", "company", "policy", None, "Rule", "Body", "2026-01-01");
+    assert_eq!(
+        classify_error(&s.insert_checked(&bad1, ConflictPolicy::Warn).unwrap_err()).code,
+        ErrorCode::ValidationError
+    );
+
+    // Missing source_doc_id fails closed
+    let bad2 = item("p2", "company", "policy", Some("k1"), "Rule", "Body", "2026-01-01");
+    assert_eq!(
+        classify_error(&s.insert_checked(&bad2, ConflictPolicy::Warn).unwrap_err()).code,
+        ErrorCode::ValidationError
+    );
+
+    // Providing both succeeds
+    let mut good = item("p3", "company", "policy", Some("k1"), "Rule", "Body", "2026-01-01");
+    good.source_doc_id = Some("handbook".into());
+    assert!(s.insert_checked(&good, ConflictPolicy::Warn).is_ok());
+
+    // Unconfigured category remains free-form
+    let free = item("n1", "company", "notes", None, "Free Note", "No key or doc needed.", "2026-01-01");
+    assert!(s.insert_checked(&free, ConflictPolicy::Warn).is_ok());
+}
+
+#[test]
+fn e109_category_rule_enforces_allowed_edge_rel_types() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.set_category_rule(&ntkg::CategoryRule {
+        category: "service".into(),
+        require_subject_key: false,
+        require_source_doc: false,
+        require_source_quote: false,
+        allowed_rel_types: Some(vec!["DEPENDS_ON".into(), "OWNED_BY".into()]),
+    })
+    .unwrap();
+    s.insert(&item("svc-a", "company", "service", None, "Auth Service", "Handles SSO.", "2026-01-01")).unwrap();
+    s.insert(&item("svc-b", "company", "service", None, "DB Service", "Stores users.", "2026-01-01")).unwrap();
+
+    let bad_edge = MemoryEdge {
+        from_id: "svc-a".into(),
+        rel_type: "RANDOM_LINK".into(),
+        to_id: "svc-b".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    };
+    assert_eq!(
+        classify_error(&s.add_edge(&bad_edge).unwrap_err()).code,
+        ErrorCode::ValidationError
+    );
+
+    let mut good_edge = bad_edge;
+    good_edge.rel_type = "DEPENDS_ON".into();
+    assert!(s.add_edge(&good_edge).is_ok());
+}
+
+#[test]
+fn e110_stats_reports_pending_superseded_and_compaction_ratio() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("v1", "company", "hr", Some("cap"), "Cap v1", "100", "2026-01-01")).unwrap();
+    s.supersede("v1", &item("v2", "company", "hr", Some("cap"), "Cap v2", "200", "2026-02-01")).unwrap();
+    s.insert_with_governance(
+        &item("p1", "company", "hr", None, "Pending Note", "Draft.", "2026-03-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+
+    let st = s.stats().unwrap();
+    assert_eq!(st.total_items, 3);
+    assert_eq!(st.active_items, 1);
+    assert_eq!(st.retired_items, 1);
+    assert_eq!(st.pending_items, 1);
+    assert_eq!(st.superseded_items, 1);
+    assert!((st.compaction_ratio - 0.3333).abs() < 0.001);
+}

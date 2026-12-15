@@ -282,6 +282,15 @@ enum Cmd {
         #[arg(long)] api_key: Option<String>,
         #[arg(long, default_value_t = 32)] batch_size: usize,
     },
+    /// Register an optional per-category write rule (required fields and/or allowed edge rel_types).
+    CategoryRule {
+        #[arg(long)] category: String,
+        #[arg(long)] require_subject_key: bool,
+        #[arg(long)] require_source_doc: bool,
+        #[arg(long)] require_source_quote: bool,
+        /// Comma-separated allowed edge rel_types for outgoing edges from this category.
+        #[arg(long)] allowed_rel_types: Option<String>,
+    },
     /// Print canonical JSON tool manifest.
     Manifest,
     /// Run a reproducible ingest + query benchmark (deletes temp DB on exit).
@@ -1193,6 +1202,29 @@ fn run(cli: Cli) -> Result<()> {
                 )
                 .into());
             }
+        }
+        Cmd::CategoryRule {
+            category,
+            require_subject_key,
+            require_source_doc,
+            require_source_quote,
+            allowed_rel_types,
+        } => {
+            let allowed = allowed_rel_types.map(|s| {
+                s.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            });
+            let rule = ntkg::CategoryRule {
+                category,
+                require_subject_key,
+                require_source_doc,
+                require_source_quote,
+                allowed_rel_types: allowed,
+            };
+            store.set_category_rule(&rule)?;
+            println!("{}", serde_json::to_string_pretty(&rule)?);
         }
         Cmd::Mcp {
             lock_team,

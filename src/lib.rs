@@ -32,7 +32,7 @@ pub use error::{classify_error, ErrorCode, NtkgError};
 pub use manifest::{manifest, TOOL_NAMES};
 pub use markdown::IngestMdReport;
 pub use types::{
-    AnswerableReport, ApproveOutcome, CallerContext, ConflictGroup, ConflictPolicy,
+    AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
     ConflictQueueReport, DetailLevel, DiffReport, FactStatus, HistoryReport, ImportReport,
     InsertOutcome, ItemDetail, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem,
     MergeOutcome, NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit, RetireOutcome,
@@ -384,6 +384,14 @@ impl Ntkg {
                 vec BLOB NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS memory_category_rules (
+                category TEXT PRIMARY KEY,
+                require_subject_key INTEGER NOT NULL DEFAULT 0,
+                require_source_doc INTEGER NOT NULL DEFAULT 0,
+                require_source_quote INTEGER NOT NULL DEFAULT 0,
+                allowed_rel_types TEXT
+            );
+
             CREATE TABLE IF NOT EXISTS memory_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 from_id TEXT NOT NULL,
@@ -673,10 +681,60 @@ impl Ntkg {
         Ok(())
     }
 
+    /// Register an optional per-category write rule (required fields and/or allowed edge `rel_type`s).
+    /// Categories without a registered rule remain free-form.
+    pub fn set_category_rule(&self, rule: &CategoryRule) -> Result<()> {
+        let cat = sanitize(&rule.category, "category")?.to_lowercase();
+        let allowed_json = match &rule.allowed_rel_types {
+            Some(list) => {
+                let mut clean = Vec::with_capacity(list.len());
+                for r in list {
+                    clean.push(sanitize(r, "allowed_rel_types")?);
+                }
+                Some(serde_json::to_string(&clean)?)
+            }
+            None => None,
+        };
+        self.conn.execute(
+            "INSERT OR REPLACE INTO memory_category_rules
+                (category, require_subject_key, require_source_doc, require_source_quote, allowed_rel_types)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                cat,
+                rule.require_subject_key as i64,
+                rule.require_source_doc as i64,
+                rule.require_source_quote as i64,
+                allowed_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_category_rule(&self, category: &str) -> Result<Option<CategoryRule>> {
+        let cat = sanitize(category, "category")?.to_lowercase();
+        let row: Option<(String, i64, i64, i64, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT category, require_subject_key, require_source_doc, require_source_quote, allowed_rel_types
+                   FROM memory_category_rules WHERE category = ?1",
+                params![cat],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(category, rsk, rsd, rsq, rels)| CategoryRule {
+            category,
+            require_subject_key: rsk != 0,
+            require_source_doc: rsd != 0,
+            require_source_quote: rsq != 0,
+            allowed_rel_types: rels.and_then(|s| serde_json::from_str(&s).ok()),
+        }))
+    }
+
     pub fn add_edge(&self, edge: &MemoryEdge) -> Result<()> {
         let from_id = sanitize_id(&edge.from_id, "from_id")?;
         let to_id = sanitize_id(&edge.to_id, "to_id")?;
         let rel = sanitize(&edge.rel_type, "rel_type")?;
+        validate_edge_category_rule(&self.conn, &from_id, &rel)?;
         let effective_from = validate_date(&edge.effective_from, "effective_from")?;
         let retired_at = match edge.retired_at.as_deref() {
             Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
@@ -739,6 +797,7 @@ impl Ntkg {
             c.source_doc_id.as_deref(),
             c.source_quote.as_deref(),
         )?;
+        validate_category_rule_tx(&tx, &c)?;
         tx.execute(
             "INSERT INTO memory_items
                 (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
@@ -1167,6 +1226,7 @@ impl Ntkg {
             c.source_doc_id.as_deref(),
             c.source_quote.as_deref(),
         )?;
+        validate_category_rule_tx(&tx, &c)?;
 
         let changed = tx.execute(
             "UPDATE memory_items
@@ -1795,10 +1855,30 @@ impl Ntkg {
             .conn
             .query_row("SELECT COUNT(*) FROM memory_items", [], |r| r.get(0))?;
         let active_items: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM memory_items WHERE retired_at IS NULL",
+            "SELECT COUNT(*) FROM memory_items WHERE retired_at IS NULL AND status = 'active'",
             [],
             |r| r.get(0),
         )?;
+        let pending_items: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?;
+        let superseded_items: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE replaced_by IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let retired_items: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE retired_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let compaction_ratio = if total_items > 0 {
+            ((superseded_items as f64 / total_items as f64) * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
         let aliases: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM memory_aliases", [], |r| r.get(0))?;
@@ -1841,7 +1921,10 @@ impl Ntkg {
         Ok(StoreStats {
             total_items,
             active_items,
-            retired_items: total_items - active_items,
+            retired_items,
+            pending_items,
+            superseded_items,
+            compaction_ratio,
             aliases,
             edges,
             sources,
@@ -3071,6 +3154,81 @@ fn matches_alias_phrase(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn validate_category_rule_tx(conn: &Connection, c: &CleanItem) -> Result<()> {
+    let row: Option<(i64, i64, i64)> = conn
+        .query_row(
+            "SELECT require_subject_key, require_source_doc, require_source_quote
+               FROM memory_category_rules WHERE category = ?1",
+            params![c.category],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((req_sk, req_sd, req_sq)) = row else {
+        return Ok(());
+    };
+    if req_sk != 0 && c.subject_key.is_none() {
+        return Err(NtkgError::new(
+            ErrorCode::ValidationError,
+            format!("category \"{}\" requires `subject_key`", c.category),
+            "Provide `--subject-key` when writing to this category.",
+        )
+        .into());
+    }
+    if req_sd != 0 && c.source_doc_id.is_none() {
+        return Err(NtkgError::new(
+            ErrorCode::ValidationError,
+            format!("category \"{}\" requires `source_doc_id`", c.category),
+            "Provide `--source-doc-id` when writing to this category.",
+        )
+        .into());
+    }
+    if req_sq != 0 && c.source_quote.is_none() {
+        return Err(NtkgError::new(
+            ErrorCode::ValidationError,
+            format!("category \"{}\" requires `source_quote`", c.category),
+            "Provide `--source-quote` when writing to this category.",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_edge_category_rule(conn: &Connection, from_id: &str, rel_type: &str) -> Result<()> {
+    let cat: Option<String> = conn
+        .query_row(
+            "SELECT category FROM memory_items WHERE id = ?1",
+            params![from_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(cat) = cat else {
+        return Ok(());
+    };
+    let allowed_raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT allowed_rel_types FROM memory_category_rules WHERE category = ?1",
+            params![cat],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(Some(json_s)) = allowed_raw {
+        if let Ok(allowed) = serde_json::from_str::<Vec<String>>(&json_s) {
+            if !allowed.iter().any(|r| r == rel_type) {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "edge rel_type \"{rel_type}\" is not allowed for category \"{cat}\" (allowed: [{}])",
+                        allowed.join(", ")
+                    ),
+                    "Use an allowed `rel_type` or update the category rule via `ntkg category-rule`.",
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn insert_checked_tx(
     tx: &rusqlite::Transaction<'_>,
     c: &CleanItem,
@@ -3088,6 +3246,7 @@ fn insert_checked_tx_with_trust(
     trust: SourceTrust,
 ) -> Result<InsertOutcome> {
     verify_quote_against_source(tx, c.source_doc_id.as_deref(), c.source_quote.as_deref())?;
+    validate_category_rule_tx(tx, c)?;
 
     let mut active_conflicts = Vec::new();
     if c.retired_at.is_none() {

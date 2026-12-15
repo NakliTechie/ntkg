@@ -216,6 +216,9 @@ pub struct StoreStats {
     pub total_items: i64,
     pub active_items: i64,
     pub retired_items: i64,
+    pub pending_items: i64,
+    pub superseded_items: i64,
+    pub compaction_ratio: f64,
     pub aliases: i64,
     pub edges: i64,
     pub sources: i64,
@@ -223,6 +226,19 @@ pub struct StoreStats {
     pub scopes: Vec<String>,
     pub categories: Vec<String>,
     pub latest_recorded_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoryRule {
+    pub category: String,
+    #[serde(default)]
+    pub require_subject_key: bool,
+    #[serde(default)]
+    pub require_source_doc: bool,
+    #[serde(default)]
+    pub require_source_quote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_rel_types: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
