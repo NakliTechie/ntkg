@@ -3208,3 +3208,153 @@ fn e131_mcp_lock_team_isolates_get_list_history_and_strips_caller_user() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e132_approved_at_gates_known_as_of_and_revert_to_sub_approval() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut draft = item(
+        "d-app",
+        "company",
+        "hr",
+        Some("bonus"),
+        "Bonus Policy",
+        "Annual bonus target is 15 percent.",
+        "2026-01-01",
+    );
+    draft.recorded_at = Some("2026-01-05T08:00:00Z".into());
+    s.insert_with_governance(
+        &draft,
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+
+    // Approved on 2026-02-01.
+    s.approve_at(
+        "d-app",
+        ConflictPolicy::Warn,
+        None,
+        Some("hr-lead"),
+        Some("2026-02-01T10:00:00Z"),
+    )
+    .unwrap();
+
+    // Before approval (2026-01-15), known_as_of must NOT return d-app.
+    let before = s
+        .retrieve_bitemporal(
+            "bonus target 15 percent",
+            CallerContext::default(),
+            "2026-03-01",
+            Some("2026-01-15"),
+            0,
+            5,
+            None,
+        )
+        .unwrap();
+    assert!(before.hits.is_empty());
+
+    // After approval (2026-02-02), known_as_of returns d-app with approved_at stamped.
+    let after = s
+        .retrieve_bitemporal(
+            "bonus target 15 percent",
+            CallerContext::default(),
+            "2026-03-01",
+            Some("2026-02-02"),
+            0,
+            5,
+            None,
+        )
+        .unwrap();
+    assert_eq!(after.hits.len(), 1);
+    assert_eq!(
+        after.hits[0].item.approved_at.as_deref(),
+        Some("2026-02-01T10:00:00Z")
+    );
+
+    // Reverting to 2026-01-15 retires d-app because it was approved after 2026-01-15.
+    let rep = s
+        .revert_to("2026-01-15", "admin", "2026-02-10", Some("2026-02-10T00:00:00Z"))
+        .unwrap();
+    assert_eq!(rep.retired_ids, vec!["d-app"]);
+}
+
+#[test]
+fn e133_propagate_embeddings_boosts_1hop_recall_and_blocks_cross_tenant_leak() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("pub-a", "company", "ops", None, "Alpha Hub", "Gateway node.", "2026-01-01"))
+        .unwrap();
+    s.insert(&item("pub-b", "company", "ops", None, "Beta Leaf", "Downstream service.", "2026-01-01"))
+        .unwrap();
+    s.insert(&item("hr-sec", "dept:hr", "hr", None, "HR Secret", "Executive salary.", "2026-01-01"))
+        .unwrap();
+
+    s.set_embedding("pub-a", "m1", &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    s.set_embedding("pub-b", "m1", &[0.0, 1.0, 0.0, 0.0]).unwrap();
+    s.set_embedding("hr-sec", "m1", &[0.0, 0.0, 1.0, 0.0]).unwrap();
+
+    // Link pub-a <-> pub-b (same scope) and pub-a -> hr-sec (cross-scope).
+    s.add_edge(&MemoryEdge {
+        from_id: "pub-a".into(),
+        rel_type: "feeds".into(),
+        to_id: "pub-b".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "pub-a".into(),
+        rel_type: "links".into(),
+        to_id: "hr-sec".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+
+    let rep = s.propagate_embeddings("m1", 0.5, 1).unwrap();
+    assert_eq!(rep.edges_used, 2);
+    assert!(rep.items_propagated >= 2);
+
+    // Query vector [1, 0, 0, 0] now recalls pub-b via graph-modified embeddings with 0 query hops.
+    let res = s
+        .retrieve_hybrid(
+            "unrelated query",
+            Some(&[1.0, 0.0, 0.0, 0.0]),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    let ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
+    assert!(ids.contains(&"pub-a"));
+    assert!(ids.contains(&"pub-b"));
+
+    // Query vector [0, 0, 1, 0] (hr-sec's vector) as anonymous company caller must NOT recall pub-a!
+    let leak_check = s
+        .retrieve_hybrid(
+            "unrelated query",
+            Some(&[0.0, 0.0, 1.0, 0.0]),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(leak_check.hits.is_empty());
+}

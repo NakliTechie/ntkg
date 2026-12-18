@@ -34,15 +34,15 @@ pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
 pub use types::{
     AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
     ConflictQueueReport, DetailLevel, DiffReport, FactStatus, GoldenCase, GoldenFailure,
-    GoldenReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, ItemEdits, ItemFilter,
-    JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem, MergeOutcome,
-    NewMemoryItem, PromoteOutcome, PurgeReport, RejectOutcome, RelatedHit, RetireOutcome,
-    RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport, SemanticReranker, SourceDoc,
-    SourceRecord, SourceTrust, StoreStats,
+    GoldenReport, GraphEmbedReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail,
+    ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge,
+    MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, PurgeReport, RejectOutcome,
+    RelatedHit, RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport,
+    SemanticReranker, SourceDoc, SourceRecord, SourceTrust, StoreStats,
 };
 
 /// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 const CONTROL: &[&str] = &[
     "<|", "|>", "<think>", "</think>", "<start_of_turn>", "<end_of_turn>",
@@ -65,7 +65,7 @@ const MAX_BOUNDED_LIMIT: usize = 200;
 
 const ITEM_COLS: &str = "id, scope, category, subject_key, title, body, source_doc_id, \
     source_quote, source_loc, effective_from, retired_at, recorded_at, retired_recorded_at, \
-    replaced_by, updated_by, status, source_trust, retired_by, decided_by";
+    replaced_by, updated_by, status, source_trust, retired_by, decided_by, approved_at";
 
 pub struct Ntkg {
     conn: Connection,
@@ -545,6 +545,11 @@ impl Ntkg {
               WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
             params![sc],
         )?;
+        let _ = tx.execute(
+            "DELETE FROM memory_graph_embeddings
+              WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
+            params![sc],
+        )?;
         let edges_deleted = tx.execute(
             "DELETE FROM memory_edges
               WHERE from_id IN (SELECT id FROM memory_items WHERE scope = ?1)
@@ -628,6 +633,8 @@ impl Ntkg {
             "SELECT MAX(ts) FROM (
                 SELECT MAX(recorded_at) AS ts FROM memory_items
                 UNION ALL
+                SELECT MAX(approved_at) AS ts FROM memory_items WHERE approved_at IS NOT NULL
+                UNION ALL
                 SELECT MAX(retired_recorded_at) AS ts FROM memory_items WHERE retired_recorded_at IS NOT NULL
                 UNION ALL
                 SELECT MAX(recorded_at) AS ts FROM memory_edges
@@ -658,7 +665,7 @@ impl Ntkg {
         let target_sql = format!(
             "SELECT {ITEM_COLS} FROM memory_items
               WHERE status = 'active'
-                AND recorded_at <= ?1
+                AND COALESCE(approved_at, recorded_at) <= ?1
                 AND (retired_at IS NULL OR COALESCE(retired_recorded_at, retired_at) > ?1)
               ORDER BY recorded_at ASC, id ASC"
         );
@@ -773,10 +780,15 @@ impl Ntkg {
                 params![rowid, old.title, old.body, old.category],
             )?;
 
-            // Clone stored embedding if the original item had one.
+            // Clone stored embeddings (original + graph-modified) if the original item had them.
             tx.execute(
                 "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec)
                  SELECT ?1, model, dim, scale, vec FROM memory_embeddings WHERE item_id = ?2",
+                params![new_id, old.id],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO memory_graph_embeddings (item_id, model, dim, scale, vec)
+                 SELECT ?1, model, dim, scale, vec FROM memory_graph_embeddings WHERE item_id = ?2",
                 params![new_id, old.id],
             )?;
 
@@ -978,6 +990,7 @@ impl Ntkg {
                 source_trust TEXT NOT NULL DEFAULT 'user_stated',
                 retired_by TEXT,
                 decided_by TEXT,
+                approved_at TEXT,
                 access_count INTEGER NOT NULL DEFAULT 0,
                 last_accessed_at TEXT
             );
@@ -1010,6 +1023,14 @@ impl Ntkg {
             );
 
             CREATE TABLE IF NOT EXISTS memory_embeddings (
+                item_id TEXT PRIMARY KEY,
+                model TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                scale REAL NOT NULL,
+                vec BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_graph_embeddings (
                 item_id TEXT PRIMARY KEY,
                 model TEXT NOT NULL,
                 dim INTEGER NOT NULL,
@@ -1089,6 +1110,10 @@ impl Ntkg {
         if !cols.contains("decided_by") {
             self.conn
                 .execute("ALTER TABLE memory_items ADD COLUMN decided_by TEXT", [])?;
+        }
+        if !cols.contains("approved_at") {
+            self.conn
+                .execute("ALTER TABLE memory_items ADD COLUMN approved_at TEXT", [])?;
         }
 
         // Additive migration for bi-temporal columns on memory_aliases.
@@ -1607,8 +1632,26 @@ impl Ntkg {
         expected_active_id: Option<&str>,
         decided_by: Option<&str>,
     ) -> Result<ApproveOutcome> {
+        self.approve_at(id, policy, expected_active_id, decided_by, None)
+    }
+
+    /// Approve a `pending` fact with optional `decided_by` actor and explicit `approved_at`
+    /// transaction timestamp (`YYYY-MM-DD` or RFC 3339 UTC) so `known_as_of` and `revert_to`
+    /// treat the fact as active only from `approved_at` onward.
+    pub fn approve_at(
+        &mut self,
+        id: &str,
+        policy: ConflictPolicy,
+        expected_active_id: Option<&str>,
+        decided_by: Option<&str>,
+        approved_at: Option<&str>,
+    ) -> Result<ApproveOutcome> {
         let id = sanitize_id(id, "id")?;
         let actor = sanitize_opt(&decided_by.map(ToString::to_string), "decided_by")?;
+        let approved_ts = match approved_at {
+            Some(ts) => Some(validate_record_time(ts, "approved_at")?),
+            None => None,
+        };
         let expected = match expected_active_id {
             Some(e) => Some(sanitize_id(e, "expected_active_id")?),
             None => None,
@@ -1643,6 +1686,17 @@ impl Ntkg {
             )
             .into());
         }
+        if let Some(ref ts) = approved_ts {
+            if ts < &recorded_at {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!("approved_at \"{ts}\" cannot precede draft recorded_at \"{recorded_at}\""),
+                    "Pass `approved_at` >= the draft's `recorded_at`.",
+                )
+                .into());
+            }
+        }
+        let retire_rec = approved_ts.as_deref().unwrap_or(&recorded_at);
 
         let mut active_conflicts = Vec::new();
         if let Some(ref key) = subject_key {
@@ -1692,7 +1746,7 @@ impl Ntkg {
                             "UPDATE memory_items
                                 SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3, retired_by = COALESCE(?4, retired_by)
                               WHERE id = ?5 AND retired_at IS NULL",
-                            params![effective_from, recorded_at, id, actor, old_id],
+                            params![effective_from, retire_rec, id, actor, old_id],
                         )?;
                         superseded_ids.push(old_id.clone());
                     }
@@ -1701,8 +1755,12 @@ impl Ntkg {
         }
 
         tx.execute(
-            "UPDATE memory_items SET status = 'active', decided_by = COALESCE(?2, decided_by) WHERE id = ?1",
-            params![id, actor],
+            "UPDATE memory_items
+                SET status = 'active',
+                    decided_by = COALESCE(?2, decided_by),
+                    approved_at = COALESCE(?3, approved_at)
+              WHERE id = ?1",
+            params![id, actor, approved_ts],
         )?;
         tx.commit()?;
         let conflicts = if policy == ConflictPolicy::Warn {
@@ -1841,10 +1899,13 @@ impl Ntkg {
         }
         superseded_ids.extend(ins.superseded_ids);
 
-        // Stamp decided_by on the new active item and mark the pending draft as approved+superseded.
+        // Stamp decided_by and approved_at on the new active item and mark the pending draft as approved+superseded.
         tx.execute(
-            "UPDATE memory_items SET decided_by = COALESCE(?2, decided_by) WHERE id = ?1",
-            params![active_id, actor],
+            "UPDATE memory_items
+                SET decided_by = COALESCE(?2, decided_by),
+                    approved_at = ?3
+              WHERE id = ?1",
+            params![active_id, actor, clean.recorded_at],
         )?;
         tx.execute(
             "UPDATE memory_items
@@ -2975,6 +3036,10 @@ impl Ntkg {
                     let trust = jitem.source_trust.unwrap_or(SourceTrust::UserStated);
                     let ret_by = sanitize_opt(&jitem.retired_by, "retired_by")?;
                     let dec_by = sanitize_opt(&jitem.decided_by, "decided_by")?;
+                    let app_at = match jitem.approved_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => Some(validate_record_time(r, "approved_at")?),
+                        _ => None,
+                    };
                     if status == FactStatus::Active && c.retired_at.is_none() {
                         let out = insert_checked_tx_with_trust(&tx, &c, policy, None, trust)?;
                         report.conflicts.extend(out.conflicts);
@@ -3009,13 +3074,14 @@ impl Ntkg {
                             params![rowid, c.title, c.body, c.category],
                         )?;
                     }
-                    if ret_by.is_some() || dec_by.is_some() {
+                    if ret_by.is_some() || dec_by.is_some() || app_at.is_some() {
                         tx.execute(
                             "UPDATE memory_items
                                 SET retired_by = COALESCE(?2, retired_by),
-                                    decided_by = COALESCE(?3, decided_by)
+                                    decided_by = COALESCE(?3, decided_by),
+                                    approved_at = COALESCE(?4, approved_at)
                               WHERE id = ?1",
-                            params![c.id, ret_by, dec_by],
+                            params![c.id, ret_by, dec_by, app_at],
                         )?;
                     }
                     report.items_imported += 1;
@@ -3144,6 +3210,7 @@ impl Ntkg {
                 source_trust: Some(it.source_trust),
                 retired_by: it.retired_by,
                 decided_by: it.decided_by,
+                approved_at: it.approved_at,
             });
             writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
             count += 1;
@@ -3429,7 +3496,7 @@ impl Ntkg {
                 "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                         m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                         m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                        m.status, m.source_trust, m.retired_by, m.decided_by,
+                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
                         f.score
                    FROM (
                        SELECT rowid, rank AS score
@@ -3442,7 +3509,7 @@ impl Ntkg {
                   WHERE m.status = 'active'
                     AND m.scope IN (SELECT value FROM json_each(?2))
                     AND (?7 IS NULL OR m.category = ?7)
-                    AND m.recorded_at <= ?4
+                    AND COALESCE(m.approved_at, m.recorded_at) <= ?4
                     AND m.effective_from <= ?3
                     AND (
                         m.retired_at IS NULL
@@ -3467,7 +3534,7 @@ impl Ntkg {
                 |r| {
                     Ok(RetrievalHit {
                         item: row_to_item(r)?,
-                        bm25: r.get(19)?,
+                        bm25: r.get(20)?,
                     })
                 },
             )? {
@@ -3483,7 +3550,7 @@ impl Ntkg {
                     "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                             m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                             m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                            m.status, m.source_trust, m.retired_by, m.decided_by,
+                            m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
                             memory_fts.rank AS score
                        FROM memory_fts
                        CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
@@ -3491,7 +3558,7 @@ impl Ntkg {
                         AND m.status = 'active'
                         AND m.scope IN (SELECT value FROM json_each(?2))
                         AND (?6 IS NULL OR m.category = ?6)
-                        AND m.recorded_at <= ?4
+                        AND COALESCE(m.approved_at, m.recorded_at) <= ?4
                         AND m.effective_from <= ?3
                         AND (
                             m.retired_at IS NULL
@@ -3513,7 +3580,7 @@ impl Ntkg {
                     |r| {
                         Ok(RetrievalHit {
                             item: row_to_item(r)?,
-                            bm25: r.get(19)?,
+                            bm25: r.get(20)?,
                         })
                     },
                 )? {
@@ -3597,7 +3664,7 @@ impl Ntkg {
                 AND m.status = 'active'
                 AND m.scope IN (SELECT value FROM json_each(?2))
                 AND (?5 IS NULL OR m.category = ?5)
-                AND m.recorded_at <= ?4
+                AND COALESCE(m.approved_at, m.recorded_at) <= ?4
                 AND m.effective_from <= ?3
                 AND (
                     m.retired_at IS NULL
@@ -3653,7 +3720,7 @@ impl Ntkg {
                        )
                        AND m.status = 'active'
                        AND m.scope IN (SELECT value FROM json_each(?4))
-                       AND m.recorded_at <= ?3
+                       AND COALESCE(m.approved_at, m.recorded_at) <= ?3
                        AND m.effective_from <= ?2
                        AND (
                            m.retired_at IS NULL
@@ -3665,7 +3732,7 @@ impl Ntkg {
                        m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                       m.status, m.source_trust, m.retired_by, m.decided_by
+                       m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at
                   FROM walk w
                   JOIN memory_items m ON m.id = w.node_id
                  WHERE w.depth > 0
@@ -3780,6 +3847,170 @@ impl Ntkg {
         Ok(out)
     }
 
+    /// Offline two-stage graph-modified embedding propagation (`arXiv:2610.18410`):
+    /// blends neighbor vectors over active edges into `memory_graph_embeddings` while keeping
+    /// original `memory_embeddings` untouched. Enforces scope isolation: only propagates across
+    /// same-scope edges or from `company` into narrower scopes (never leaking tenant semantics upward).
+    pub fn propagate_embeddings(
+        &mut self,
+        model: &str,
+        alpha: f32,
+        hops: usize,
+    ) -> Result<GraphEmbedReport> {
+        let model = sanitize(model, "model")?;
+        let alpha = alpha.clamp(0.0, 1.0);
+        let hops = hops.clamp(1, MAX_HOPS_CAP);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Load original vectors + scope for active items of this model.
+        let mut orig: HashMap<String, (String, Vec<f32>)> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT e.item_id, m.scope, e.scale, e.vec
+                   FROM memory_embeddings e
+                   JOIN memory_items m ON m.id = e.item_id
+                  WHERE e.model = ?1
+                    AND m.status = 'active'
+                    AND m.retired_at IS NULL",
+            )?;
+            for row in stmt.query_map(params![model], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, f64>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })? {
+                let (id, scope, scale, blob) = row?;
+                let vec: Vec<f32> = blob
+                    .into_iter()
+                    .map(|b| ((b as i8) as f64 * scale) as f32)
+                    .collect();
+                orig.insert(id, (scope, vec));
+            }
+        }
+
+        // Build scope-safe directed adjacency: `target <- source` only if source is in same scope
+        // or source is `company` (public). Never pull private tenant vectors into `company` or another tenant.
+        let mut incoming: HashMap<String, Vec<String>> = HashMap::new();
+        let mut edges_used = 0usize;
+        {
+            let mut estmt = tx.prepare(
+                "SELECT from_id, to_id FROM memory_edges WHERE retired_at IS NULL",
+            )?;
+            for row in estmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (a, b) = row?;
+                let (Some((sa, va)), Some((sb, vb))) = (orig.get(&a), orig.get(&b)) else {
+                    continue;
+                };
+                if va.len() != vb.len() || va.is_empty() {
+                    continue;
+                }
+                let mut used = false;
+                if sa == sb || sa == "company" {
+                    incoming.entry(b.clone()).or_default().push(a.clone());
+                    used = true;
+                }
+                if sa == sb || sb == "company" {
+                    incoming.entry(a.clone()).or_default().push(b.clone());
+                    used = true;
+                }
+                if used {
+                    edges_used += 1;
+                }
+            }
+        }
+
+        let mut cur: HashMap<String, Vec<f32>> = orig
+            .iter()
+            .map(|(k, (_, v))| (k.clone(), v.clone()))
+            .collect();
+
+        for _ in 0..hops {
+            let mut next: HashMap<String, Vec<f32>> = HashMap::with_capacity(cur.len());
+            for (id, (_, v0)) in &orig {
+                let Some(nbrs) = incoming.get(id) else {
+                    next.insert(id.clone(), cur[id].clone());
+                    continue;
+                };
+                if nbrs.is_empty() {
+                    next.insert(id.clone(), cur[id].clone());
+                    continue;
+                }
+                let dim = v0.len();
+                let mut mean = vec![0.0f32; dim];
+                for nid in nbrs {
+                    if let Some(nv) = cur.get(nid) {
+                        for (m, &x) in mean.iter_mut().zip(nv.iter()) {
+                            *m += x;
+                        }
+                    }
+                }
+                let inv_n = 1.0 / (nbrs.len() as f32);
+                let mut blended = vec![0.0f32; dim];
+                let mut norm_sq = 0.0f64;
+                for i in 0..dim {
+                    let val = (1.0 - alpha) * v0[i] + alpha * (mean[i] * inv_n);
+                    blended[i] = val;
+                    norm_sq += (val as f64) * (val as f64);
+                }
+                let norm = norm_sq.sqrt();
+                if norm > 0.0 {
+                    let inv = (1.0 / norm) as f32;
+                    for x in &mut blended {
+                        *x *= inv;
+                    }
+                }
+                next.insert(id.clone(), blended);
+            }
+            cur = next;
+        }
+
+        // Write propagated vectors into `memory_graph_embeddings` without modifying `memory_embeddings`.
+        tx.execute(
+            "DELETE FROM memory_graph_embeddings WHERE model = ?1",
+            params![model],
+        )?;
+        let mut items_propagated = 0usize;
+        {
+            let mut ins = tx.prepare(
+                "INSERT OR REPLACE INTO memory_graph_embeddings (item_id, model, dim, scale, vec)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (id, vec) in &cur {
+                if !incoming.contains_key(id) {
+                    continue;
+                }
+                let max_abs = vec
+                    .iter()
+                    .map(|x| x.abs())
+                    .fold(0.0f32, f32::max)
+                    .max(1e-8);
+                let scale = max_abs / 127.0;
+                let qvec: Vec<u8> = vec
+                    .iter()
+                    .map(|x| ((x / scale).round().clamp(-127.0, 127.0) as i8) as u8)
+                    .collect();
+                ins.execute(params![id, model, vec.len() as i64, scale as f64, qvec])?;
+                items_propagated += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(GraphEmbedReport {
+            model,
+            items_propagated,
+            edges_used,
+            hops,
+            alpha,
+        })
+    }
+
     /// Single-file hybrid bi-temporal retrieval combining BM25 FTS5 + `i8`-quantized cosine search
     /// via Reciprocal Rank Fusion (RRF). When `query_embedding` is `None`, runs pure deterministic BM25.
     #[allow(clippy::too_many_arguments)]
@@ -3858,7 +4089,7 @@ impl Ntkg {
             "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                     m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                     m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                    m.status, m.source_trust, m.retired_by, m.decided_by,
+                    m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
                     e.scale, e.vec
                FROM memory_embeddings e
                JOIN memory_items m ON m.id = e.item_id
@@ -3866,7 +4097,7 @@ impl Ntkg {
                 AND m.status = 'active'
                 AND m.scope IN (SELECT value FROM json_each(?2))
                 AND (?5 IS NULL OR m.category = ?5)
-                AND m.recorded_at <= ?4
+                AND COALESCE(m.approved_at, m.recorded_at) <= ?4
                 AND m.effective_from <= ?3
                 AND (
                     m.retired_at IS NULL
@@ -3880,8 +4111,8 @@ impl Ntkg {
             params![dim, scopes_json, as_of_v, known, cat_filter],
             |r| {
                 let item = row_to_item(r)?;
-                let scale: f64 = r.get(19)?;
-                let blob: Vec<u8> = r.get(20)?;
+                let scale: f64 = r.get(20)?;
+                let blob: Vec<u8> = r.get(21)?;
                 Ok((item, scale, blob))
             },
         )? {
@@ -3900,7 +4131,53 @@ impl Ntkg {
             }
         }
 
-        if vec_scored.is_empty() {
+        // 2b. Scan optional graph-modified embeddings (`memory_graph_embeddings`) under the same guards.
+        let mut gvec_stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                    m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
+                    e.scale, e.vec
+               FROM memory_graph_embeddings e
+               JOIN memory_items m ON m.id = e.item_id
+              WHERE e.dim = ?1
+                AND m.status = 'active'
+                AND m.scope IN (SELECT value FROM json_each(?2))
+                AND (?5 IS NULL OR m.category = ?5)
+                AND COALESCE(m.approved_at, m.recorded_at) <= ?4
+                AND m.effective_from <= ?3
+                AND (
+                    m.retired_at IS NULL
+                    OR m.retired_at > ?3
+                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
+                )",
+        )?;
+        let mut gvec_scored: Vec<(f64, MemoryItem)> = Vec::new();
+        for row in gvec_stmt.query_map(
+            params![dim, scopes_json, as_of_v, known, cat_filter],
+            |r| {
+                let item = row_to_item(r)?;
+                let scale: f64 = r.get(20)?;
+                let blob: Vec<u8> = r.get(21)?;
+                Ok((item, scale, blob))
+            },
+        )? {
+            let (item, scale, blob) = row?;
+            if blob.len() != qvec.len() {
+                continue;
+            }
+            let dot: f64 = qvec
+                .iter()
+                .zip(blob.iter())
+                .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
+                .sum();
+            let cos = dot / q_norm;
+            if cos > 0.25 {
+                gvec_scored.push((cos, item));
+            }
+        }
+
+        if vec_scored.is_empty() && gvec_scored.is_empty() {
             if opts.detail == DetailLevel::Summary {
                 for h in &mut res.hits {
                     h.item.body.clear();
@@ -3923,8 +4200,10 @@ impl Ntkg {
 
         vec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         vec_scored.truncate(limit * 2);
+        gvec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        gvec_scored.truncate(limit * 2);
 
-        // 3. Reciprocal Rank Fusion (RRF, k = 60) across BM25 hits and vector hits.
+        // 3. 3-way Reciprocal Rank Fusion (RRF, k = 60) across BM25, original vectors, and graph-modified vectors.
         let mut rrf_scores: HashMap<String, f64> = HashMap::new();
         let mut items_by_id: HashMap<String, MemoryItem> = HashMap::new();
         for (rank, h) in res.hits.iter().enumerate() {
@@ -3932,6 +4211,10 @@ impl Ntkg {
             items_by_id.insert(h.item.id.clone(), h.item.clone());
         }
         for (rank, (_cos, item)) in vec_scored.into_iter().enumerate() {
+            *rrf_scores.entry(item.id.clone()).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
+            items_by_id.entry(item.id.clone()).or_insert(item);
+        }
+        for (rank, (_cos, item)) in gvec_scored.into_iter().enumerate() {
             *rrf_scores.entry(item.id.clone()).or_insert(0.0) += 1.0 / (60.0 + (rank + 1) as f64);
             items_by_id.entry(item.id.clone()).or_insert(item);
         }
@@ -4560,6 +4843,7 @@ fn row_to_item_offset(r: &rusqlite::Row<'_>, o: usize) -> rusqlite::Result<Memor
         source_trust: SourceTrust::from_db(&r.get::<_, String>(o + 16)?),
         retired_by: r.get(o + 17)?,
         decided_by: r.get(o + 18)?,
+        approved_at: r.get(o + 19)?,
     })
 }
 

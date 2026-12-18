@@ -85,6 +85,8 @@ pub struct MemoryItem {
     pub retired_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -357,6 +359,8 @@ pub struct JsonlItem {
     pub retired_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
 }
 
 /// Typed JSONL record for lossless bulk import and export.
@@ -488,6 +492,16 @@ pub struct RevertReport {
     pub actor: String,
     pub retired_ids: Vec<String>,
     pub reactivated_ids: Vec<String>,
+}
+
+/// Report returned by `Ntkg::propagate_embeddings` (two-stage graph-modified embeddings).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GraphEmbedReport {
+    pub model: String,
+    pub items_propagated: usize,
+    pub edges_used: usize,
+    pub hops: usize,
+    pub alpha: f32,
 }
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.
