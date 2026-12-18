@@ -2726,3 +2726,277 @@ fn e125_jsonl_roundtrip_preserves_governance_and_actors_and_reads_v07_format() {
     assert_eq!(old.status, ntkg::FactStatus::Active);
     assert_eq!(old.source_trust, ntkg::SourceTrust::UserStated);
 }
+
+#[test]
+fn e126_purge_scope_hard_deletes_scope_preserves_shared_sources_and_fts_integrity() {
+    let dir = std::env::temp_dir().join(format!(
+        "ntkg_purge_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("purge.sqlite");
+
+    {
+        let mut s = Ntkg::open(&db_path).unwrap();
+        s.add_source("src-secret", "Confidential Apollo launch code 9942.", "2026-01-01")
+            .unwrap();
+        s.add_source("src-shared", "Shared handbook clause for all staff.", "2026-01-01")
+            .unwrap();
+
+        let mut sec1 = item(
+            "sec-1",
+            "project:secret",
+            "ops",
+            Some("code"),
+            "Secret Code",
+            "Confidential Apollo launch code 9942.",
+            "2026-01-01",
+        );
+        sec1.source_doc_id = Some("src-secret".into());
+        sec1.source_quote = Some("launch code 9942".into());
+        s.insert(&sec1).unwrap();
+
+        let mut sec2 = item(
+            "sec-2",
+            "project:secret",
+            "ops",
+            Some("clause"),
+            "Secret Shared",
+            "Shared handbook clause for all staff.",
+            "2026-01-01",
+        );
+        sec2.source_doc_id = Some("src-shared".into());
+        s.insert(&sec2).unwrap();
+
+        let mut pub1 = item(
+            "pub-1",
+            "company",
+            "ops",
+            Some("handbook"),
+            "Public Handbook",
+            "Shared handbook clause for all staff.",
+            "2026-01-01",
+        );
+        pub1.source_doc_id = Some("src-shared".into());
+        s.insert(&pub1).unwrap();
+
+        s.add_alias("apollo99", "launch code 9942", "project:secret")
+            .unwrap();
+        s.add_edge(&MemoryEdge {
+            from_id: "sec-1".into(),
+            rel_type: "references".into(),
+            to_id: "pub-1".into(),
+            effective_from: "2026-01-01".into(),
+            retired_at: None,
+            recorded_at: None,
+            retired_recorded_at: None,
+            source_doc_id: None,
+            source_quote: None,
+            qualifiers: None,
+        })
+        .unwrap();
+        s.set_embedding("sec-1", "test-embed", &[0.5, 0.5, 0.5, 0.5])
+            .unwrap();
+
+        let rep = s.purge_scope("project:secret").unwrap();
+        assert_eq!(rep.scope, "project:secret");
+        assert_eq!(rep.items_deleted, 2);
+        assert_eq!(rep.edges_deleted, 1);
+        assert_eq!(rep.aliases_deleted, 1);
+        assert_eq!(rep.embeddings_deleted, 1);
+        assert_eq!(rep.sources_deleted, 1); // src-secret deleted; src-shared preserved!
+
+        // VACUUM and retrieval still work cleanly on remaining facts.
+        s.vacuum().unwrap();
+        let pub_res = s
+            .retrieve("Shared handbook clause", CallerContext::default(), "2026-06-01", 5)
+            .unwrap();
+        assert_eq!(pub_res.hits.len(), 1);
+        assert_eq!(pub_res.hits[0].item.id, "pub-1");
+
+        let sec_scopes = vec!["project:secret".to_string()];
+        let sec_res = s
+            .retrieve(
+                "launch code 9942",
+                CallerContext {
+                    scopes: &sec_scopes,
+                    ..Default::default()
+                },
+                "2026-06-01",
+                5,
+            )
+            .unwrap();
+        assert!(sec_res.hits.is_empty());
+    }
+
+    // Verify FTS5 integrity-check passes after purge + VACUUM.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('integrity-check')", [])
+            .unwrap();
+        let src_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM memory_sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(src_count, 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e127_revert_to_restores_known_state_and_preserves_full_history() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut v1 = item(
+        "pto-1",
+        "company",
+        "hr",
+        Some("pto"),
+        "Annual Leave",
+        "Full-time staff get 18 days annual leave.",
+        "2026-01-01",
+    );
+    v1.recorded_at = Some("2026-01-10T09:00:00Z".into());
+    s.insert(&v1).unwrap();
+
+    let mut keep1 = item(
+        "hours-1",
+        "company",
+        "ops",
+        Some("hours"),
+        "Office Hours",
+        "Office opens at 09:00 local time.",
+        "2026-01-01",
+    );
+    keep1.recorded_at = Some("2026-01-10T09:00:00Z".into());
+    s.insert(&keep1).unwrap();
+
+    // Post-checkpoint bad mutations on 2026-02-01.
+    let mut v2 = item(
+        "pto-2",
+        "company",
+        "hr",
+        Some("pto"),
+        "Annual Leave",
+        "Full-time staff get 25 days annual leave.",
+        "2026-02-01",
+    );
+    v2.recorded_at = Some("2026-02-01T10:00:00Z".into());
+    s.supersede("pto-1", &v2).unwrap();
+    s.retire_by("hours-1", "2026-02-01", Some("2026-02-01T10:00:00Z"), Some("bot"))
+        .unwrap();
+    let mut bad1 = item(
+        "lunch-bad",
+        "company",
+        "ops",
+        Some("lunch"),
+        "Free Lunch",
+        "Free lobster lunch every Friday.",
+        "2026-02-01",
+    );
+    bad1.recorded_at = Some("2026-02-01T10:00:00Z".into());
+    s.insert(&bad1).unwrap();
+
+    let rep = s
+        .revert_to(
+            "2026-01-15",
+            "ops-lead",
+            "2026-02-10",
+            Some("2026-02-10T12:00:00Z"),
+        )
+        .unwrap();
+    assert_eq!(rep.actor, "ops-lead");
+    assert_eq!(rep.retired_ids.len(), 2);
+    assert!(rep.retired_ids.contains(&"pto-2".to_string()));
+    assert!(rep.retired_ids.contains(&"lunch-bad".to_string()));
+    assert_eq!(rep.reactivated_ids.len(), 2);
+    assert!(rep.reactivated_ids.contains(&"pto-1-revert-1".to_string()));
+    assert!(rep.reactivated_ids.contains(&"hours-1-revert-1".to_string()));
+
+    // Current retrieval matches 2026-01-15 state.
+    let pto_res = s
+        .retrieve("annual leave days", CallerContext::default(), "2026-03-01", 5)
+        .unwrap();
+    assert_eq!(pto_res.hits.len(), 1);
+    assert!(pto_res.hits[0].item.body.contains("18 days"));
+    assert_eq!(pto_res.hits[0].item.decided_by.as_deref(), Some("ops-lead"));
+
+    let lunch_res = s
+        .retrieve("Free lobster lunch", CallerContext::default(), "2026-03-01", 5)
+        .unwrap();
+    assert!(lunch_res.hits.is_empty());
+
+    // Full lineage chain is preserved: pto-1 -> pto-2 -> pto-1-revert-1 (sorted by effective_from, recorded_at).
+    let lin = s.lineage("pto-1-revert-1", 20).unwrap();
+    let ids: Vec<&str> = lin.versions.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["pto-1", "pto-1-revert-1", "pto-2"]);
+    let pto2 = s.get("pto-2").unwrap().item;
+    assert_eq!(pto2.retired_by.as_deref(), Some("ops-lead"));
+    assert_eq!(pto2.replaced_by.as_deref(), Some("pto-1-revert-1"));
+}
+
+#[test]
+fn e128_revert_to_repeated_call_is_clean_and_collision_free() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut v1 = item("f1", "company", "ops", Some("k"), "Fact", "Original.", "2026-01-01");
+    v1.recorded_at = Some("2026-01-05T08:00:00Z".into());
+    s.insert(&v1).unwrap();
+    s.set_embedding("f1", "test-embed", &[0.8, 0.2, 0.0, 0.0]).unwrap();
+    let mut target = item("f2", "company", "ops", Some("k2"), "Linked", "Target node.", "2026-01-01");
+    target.recorded_at = Some("2026-01-05T08:00:00Z".into());
+    s.insert(&target).unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "f1".into(),
+        rel_type: "depends_on".into(),
+        to_id: "f2".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-01-05T08:00:00Z".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+
+    s.retire_by("f1", "2026-01-20", Some("2026-01-20T08:00:00Z"), Some("bot"))
+        .unwrap();
+
+    // recorded_at <= known_as_of must fail closed.
+    let err = s
+        .revert_to("2026-01-10", "admin", "2026-01-10", Some("2026-01-10T12:00:00Z"))
+        .unwrap_err();
+    assert_eq!(ntkg::classify_error(&err).code, ErrorCode::ValidationError);
+
+    let r1 = s
+        .revert_to("2026-01-10", "admin", "2026-01-25", Some("2026-01-25T08:00:00Z"))
+        .unwrap();
+    assert_eq!(r1.reactivated_ids, vec!["f1-revert-1"]);
+    // Cloned edge is present on f1-revert-1.
+    let detail = s.get("f1-revert-1").unwrap();
+    assert_eq!(detail.outgoing_edges.len(), 1);
+    assert_eq!(detail.outgoing_edges[0].to_id, "f2");
+
+    // Repeating the same revert_to immediately is a clean no-op (idempotent).
+    let r_idem = s
+        .revert_to("2026-01-10", "admin", "2026-01-26", Some("2026-01-26T08:00:00Z"))
+        .unwrap();
+    assert!(r_idem.retired_ids.is_empty());
+    assert!(r_idem.reactivated_ids.is_empty());
+
+    // Retiring f1-revert-1 and reverting again allocates f1-revert-2 cleanly without ID collision.
+    s.retire_by(
+        "f1-revert-1",
+        "2026-02-01",
+        Some("2026-02-01T08:00:00Z"),
+        Some("bot"),
+    )
+    .unwrap();
+    let r2 = s
+        .revert_to("2026-01-10", "admin", "2026-02-05", Some("2026-02-05T08:00:00Z"))
+        .unwrap();
+    assert_eq!(r2.reactivated_ids, vec!["f1-revert-2"]);
+}

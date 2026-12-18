@@ -461,6 +461,28 @@ pub struct GoldenReport {
     pub failures: Vec<GoldenFailure>,
 }
 
+/// Counts-only report returned by `Ntkg::purge_scope` (no deleted content echoed).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeReport {
+    pub scope: String,
+    pub items_deleted: usize,
+    pub edges_deleted: usize,
+    pub aliases_deleted: usize,
+    pub embeddings_deleted: usize,
+    pub sources_deleted: usize,
+}
+
+/// Audit report returned by `Ntkg::revert_to`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevertReport {
+    pub known_as_of: String,
+    pub reverted_at: String,
+    pub recorded_at: String,
+    pub actor: String,
+    pub retired_ids: Vec<String>,
+    pub reactivated_ids: Vec<String>,
+}
+
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.
 /// Implement this trait to plug in a local embedder (e.g. EmbeddingGemma) or remote endpoint
 /// without adding ML dependencies to `ntkg`'s deterministic core.

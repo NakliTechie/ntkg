@@ -36,9 +36,9 @@ pub use types::{
     ConflictQueueReport, DetailLevel, DiffReport, FactStatus, GoldenCase, GoldenFailure,
     GoldenReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, ItemEdits, ItemFilter,
     JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem, MergeOutcome,
-    NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit, RetireOutcome, RetrievalHit,
-    RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc, SourceRecord, SourceTrust,
-    StoreStats,
+    NewMemoryItem, PromoteOutcome, PurgeReport, RejectOutcome, RelatedHit, RetireOutcome,
+    RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport, SemanticReranker, SourceDoc,
+    SourceRecord, SourceTrust, StoreStats,
 };
 
 /// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
@@ -417,9 +417,21 @@ impl Ntkg {
     }
 
     /// Flush and truncate the WAL file into the main SQLite database (useful before measuring DB size or copying).
+    /// Fails closed if another connection holds a read lock that blocks truncation (`busy != 0`).
     pub fn checkpoint_truncate(&self) -> Result<()> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let (busy, _, _): (i64, i64, i64) = self.conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        if busy != 0 {
+            return Err(NtkgError::new(
+                ErrorCode::StorageError,
+                "WAL checkpoint(TRUNCATE) was blocked by another active reader",
+                "Close concurrent readers and retry `checkpoint_truncate()`.",
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -450,6 +462,352 @@ impl Ntkg {
         })?;
         self.conn.execute("VACUUM INTO ?1", params![path_str])?;
         Ok(())
+    }
+
+    /// Permanently hard-delete all items, FTS5 entries, edges, aliases, embeddings, and unshared
+    /// source documents belonging to `scope`, then truncate the WAL. Returns counts only.
+    pub fn purge_scope(&mut self, scope: &str) -> Result<PurgeReport> {
+        let sc = normalize_scope(scope)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Collect all items in `scope` (including seq/rowid for external-content FTS5 deletion).
+        let mut items: Vec<(i64, String, String, String, String, Option<String>)> = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT seq, id, title, body, category, source_doc_id
+                   FROM memory_items WHERE scope = ?1",
+            )?;
+            for row in stmt.query_map(params![sc], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })? {
+                items.push(row?);
+            }
+        }
+
+        // Collect candidate source doc_ids cited by purged items or edges touching purged items.
+        let mut candidate_sources: HashSet<String> = HashSet::new();
+        for (_, _, _, _, _, sdoc) in &items {
+            if let Some(d) = sdoc {
+                candidate_sources.insert(d.clone());
+            }
+        }
+        {
+            let mut estmt = tx.prepare(
+                "SELECT DISTINCT source_doc_id FROM memory_edges
+                  WHERE source_doc_id IS NOT NULL
+                    AND (from_id IN (SELECT id FROM memory_items WHERE scope = ?1)
+                         OR to_id IN (SELECT id FROM memory_items WHERE scope = ?1))",
+            )?;
+            for row in estmt.query_map(params![sc], |r| r.get::<_, String>(0))? {
+                candidate_sources.insert(row?);
+            }
+        }
+
+        // Remove external-content FTS5 entries BEFORE deleting rows from memory_items.
+        {
+            let mut fdel = tx.prepare(
+                "INSERT INTO memory_fts(memory_fts, rowid, title, body, category)
+                 VALUES ('delete', ?1, ?2, ?3, ?4)",
+            )?;
+            for (seq, _, title, body, category, _) in &items {
+                fdel.execute(params![seq, title, body, category])?;
+            }
+        }
+
+        let embeddings_deleted = tx.execute(
+            "DELETE FROM memory_embeddings
+              WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
+            params![sc],
+        )?;
+        let edges_deleted = tx.execute(
+            "DELETE FROM memory_edges
+              WHERE from_id IN (SELECT id FROM memory_items WHERE scope = ?1)
+                 OR to_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
+            params![sc],
+        )?;
+        let items_deleted = tx.execute("DELETE FROM memory_items WHERE scope = ?1", params![sc])?;
+        let aliases_deleted =
+            tx.execute("DELETE FROM memory_aliases WHERE scope = ?1", params![sc])?;
+
+        // Delete source documents ONLY if no remaining item or edge still cites them.
+        let mut sources_deleted = 0usize;
+        for doc_id in &candidate_sources {
+            let item_refs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memory_items WHERE source_doc_id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )?;
+            let edge_refs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memory_edges WHERE source_doc_id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )?;
+            if item_refs == 0 && edge_refs == 0 {
+                sources_deleted += tx.execute(
+                    "DELETE FROM memory_sources WHERE doc_id = ?1",
+                    params![doc_id],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        self.checkpoint_truncate()?;
+
+        Ok(PurgeReport {
+            scope: sc,
+            items_deleted,
+            edges_deleted,
+            aliases_deleted,
+            embeddings_deleted,
+            sources_deleted,
+        })
+    }
+
+    /// Append retirements and re-activations so the current active state matches what was known
+    /// at `known_as_of` (matching `retrieve(..., known_as_of)` semantics), while preserving the
+    /// full bi-temporal audit trail, embeddings, and edges. Idempotent when repeated.
+    pub fn revert_to(
+        &mut self,
+        known_as_of: &str,
+        actor: &str,
+        reverted_at: &str,
+        recorded_at: Option<&str>,
+    ) -> Result<RevertReport> {
+        let target_known = expand_record_upper_bound(known_as_of, "known_as_of")?;
+        let who = sanitize(actor, "actor")?;
+        let rev_at = validate_date(reverted_at, "reverted_at")?;
+        let rev_rec = match recorded_at {
+            Some(r) => validate_record_time(r, "recorded_at")?,
+            None => rev_at.clone(),
+        };
+        if rev_rec <= target_known {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "revert recorded_at \"{rev_rec}\" must be strictly after known_as_of \"{target_known}\""
+                ),
+                "Pass a `reverted_at` / `recorded_at` after `known_as_of` so the revert does not alter the historical snapshot.",
+            )
+            .into());
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Load facts known-active at `target_known` and facts currently active.
+        let target_sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items
+              WHERE status = 'active'
+                AND recorded_at <= ?1
+                AND (retired_at IS NULL OR COALESCE(retired_recorded_at, retired_at) > ?1)
+              ORDER BY recorded_at ASC, id ASC"
+        );
+        let mut target_items: Vec<MemoryItem> = Vec::new();
+        {
+            let mut stmt = tx.prepare(&target_sql)?;
+            for row in stmt.query_map(params![target_known], row_to_item)? {
+                target_items.push(row?);
+            }
+        }
+
+        let current_sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items
+              WHERE status = 'active' AND retired_at IS NULL
+              ORDER BY recorded_at ASC, id ASC"
+        );
+        let mut current_items: Vec<MemoryItem> = Vec::new();
+        {
+            let mut stmt = tx.prepare(&current_sql)?;
+            for row in stmt.query_map([], row_to_item)? {
+                current_items.push(row?);
+            }
+        }
+
+        // Match each target item against an already-active item (itself, or an active `-revert-N`
+        // clone with identical payload) so repeated `revert_to` calls are idempotent.
+        let mut keep_current_ids: HashSet<String> = HashSet::new();
+        let mut id_map: HashMap<String, String> = HashMap::new();
+        let mut to_reactivate: Vec<MemoryItem> = Vec::new();
+
+        for t in &target_items {
+            let revert_prefix = format!("{}-revert-", t.id);
+            let existing = current_items.iter().find(|c| {
+                !keep_current_ids.contains(&c.id)
+                    && (c.id == t.id
+                        || (c.id.starts_with(&revert_prefix)
+                            && c.scope == t.scope
+                            && c.category == t.category
+                            && c.subject_key == t.subject_key
+                            && c.title == t.title
+                            && c.body == t.body
+                            && c.effective_from == t.effective_from))
+            });
+            if let Some(c) = existing {
+                keep_current_ids.insert(c.id.clone());
+                id_map.insert(t.id.clone(), c.id.clone());
+            } else {
+                to_reactivate.push(t.clone());
+            }
+        }
+
+        // 1) Retire every currently active item not needed to satisfy the target snapshot.
+        let mut to_retire: Vec<String> = Vec::new();
+        for c in &current_items {
+            if !keep_current_ids.contains(&c.id) {
+                to_retire.push(c.id.clone());
+            }
+        }
+        let retired_set: HashSet<String> = to_retire.iter().cloned().collect();
+        for rid in &to_retire {
+            tx.execute(
+                "UPDATE memory_items
+                    SET retired_at = ?1, retired_recorded_at = ?2, retired_by = ?3
+                  WHERE id = ?4 AND retired_at IS NULL",
+                params![rev_at, rev_rec, who, rid],
+            )?;
+        }
+
+        // 2) Reactivate target items that are not currently active, cloning FTS5 + embeddings.
+        let mut reactivated_ids: Vec<String> = Vec::new();
+        for old in &to_reactivate {
+            let mut n = 1usize;
+            let new_id = loop {
+                let candidate = format!("{}-revert-{}", old.id, n);
+                let exists: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM memory_items WHERE id = ?1",
+                    params![candidate],
+                    |r| r.get(0),
+                )?;
+                if exists == 0 {
+                    break candidate;
+                }
+                n += 1;
+            };
+
+            tx.execute(
+                "INSERT INTO memory_items
+                    (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
+                     effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by,
+                     status, source_trust, decided_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, ?11, NULL, NULL, ?12, 'active', ?13, ?14)",
+                params![
+                    new_id,
+                    old.scope,
+                    old.category,
+                    old.subject_key,
+                    old.title,
+                    old.body,
+                    old.source_doc_id,
+                    old.source_quote,
+                    old.source_loc,
+                    old.effective_from,
+                    rev_rec,
+                    who,
+                    old.source_trust.as_str(),
+                    who,
+                ],
+            )?;
+            let rowid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+                params![rowid, old.title, old.body, old.category],
+            )?;
+
+            // Clone stored embedding if the original item had one.
+            tx.execute(
+                "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec)
+                 SELECT ?1, model, dim, scale, vec FROM memory_embeddings WHERE item_id = ?2",
+                params![new_id, old.id],
+            )?;
+
+            // Preserve lineage chain: link either the just-retired successor or the unreplaced old row.
+            match old.replaced_by.as_deref() {
+                Some(succ) if retired_set.contains(succ) => {
+                    tx.execute(
+                        "UPDATE memory_items SET replaced_by = ?1 WHERE id = ?2 AND replaced_by IS NULL",
+                        params![new_id, succ],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE memory_items SET replaced_by = ?1 WHERE id = ?2 AND replaced_by IS NULL",
+                        params![new_id, old.id],
+                    )?;
+                }
+                _ => {}
+            }
+
+            id_map.insert(old.id.clone(), new_id.clone());
+            reactivated_ids.push(new_id);
+        }
+
+        // 3) Clone active edges known at `target_known` touching any reactivated item onto the new IDs.
+        if !to_reactivate.is_empty() {
+            let react_old_ids: HashSet<String> =
+                to_reactivate.iter().map(|i| i.id.clone()).collect();
+            let mut edges_to_clone: Vec<MemoryEdge> = Vec::new();
+            {
+                let mut estmt = tx.prepare(
+                    "SELECT from_id, rel_type, to_id, effective_from, retired_at,
+                            recorded_at, retired_recorded_at, source_doc_id, source_quote, qualifiers
+                       FROM memory_edges
+                      WHERE recorded_at <= ?1
+                        AND (retired_at IS NULL OR COALESCE(retired_recorded_at, retired_at) > ?1)",
+                )?;
+                for row in estmt.query_map(params![target_known], row_to_edge)? {
+                    let e = row?;
+                    if react_old_ids.contains(&e.from_id) || react_old_ids.contains(&e.to_id) {
+                        edges_to_clone.push(e);
+                    }
+                }
+            }
+            for e in edges_to_clone {
+                let new_from = id_map.get(&e.from_id).cloned().unwrap_or(e.from_id);
+                let new_to = id_map.get(&e.to_id).cloned().unwrap_or(e.to_id);
+                let quals = e
+                    .qualifiers
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+                tx.execute(
+                    "INSERT INTO memory_edges
+                        (from_id, rel_type, to_id, effective_from, retired_at, recorded_at, retired_recorded_at,
+                         source_doc_id, source_quote, qualifiers)
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7, ?8)
+                     ON CONFLICT(from_id, rel_type, to_id, effective_from) DO NOTHING",
+                    params![
+                        new_from,
+                        e.rel_type,
+                        new_to,
+                        e.effective_from,
+                        rev_rec,
+                        e.source_doc_id,
+                        e.source_quote,
+                        quals
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(RevertReport {
+            known_as_of: target_known,
+            reverted_at: rev_at,
+            recorded_at: rev_rec,
+            actor: who,
+            retired_ids: to_retire,
+            reactivated_ids,
+        })
     }
 
     fn init_schema(&self) -> Result<()> {
