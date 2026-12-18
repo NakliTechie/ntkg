@@ -308,6 +308,14 @@ impl Ntkg {
         Ok(store)
     }
 
+    /// Initialize an `Ntkg` store over a host-opened `rusqlite::Connection` (for example with
+    /// SQLCipher keys, custom pragmas, or host-managed file permissions).
+    pub fn from_connection(conn: Connection) -> Result<Self> {
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
     /// Flush and truncate the WAL file into the main SQLite database (useful before measuring DB size or copying).
     pub fn checkpoint_truncate(&self) -> Result<()> {
         self.conn
@@ -3799,5 +3807,28 @@ mod tests {
         let stats = s.dispatch_tool("ntkg_stats", &json!({})).unwrap();
         assert_eq!(stats["active_items"], 7);
         assert_eq!(stats["retired_items"], 1);
+    }
+
+    #[test]
+    fn from_connection_initializes_schema_and_roundtrips() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA busy_timeout = 3000;").unwrap();
+        let store = Ntkg::from_connection(conn).unwrap();
+        let item = mk(
+            "host-1",
+            "company",
+            "ops",
+            None,
+            "Host Connection",
+            "Opened directly by a host server.",
+            "2026-01-01",
+            None,
+        );
+        store.insert(&item).unwrap();
+        let r = store
+            .retrieve("Host Connection", CallerContext::default(), "2026-06-01", 5)
+            .unwrap();
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.hits[0].item.id, "host-1");
     }
 }

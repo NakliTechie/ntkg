@@ -10,13 +10,20 @@ keywords = ["knowledge-graph", "sqlite", "fts5", "mcp", "bitemporal"]
 categories = ["database", "command-line-utilities"]
 
 [features]
-default = []
+default = ["bundled", "cli"]
+bundled = ["rusqlite/bundled"]
+cli = ["dep:clap"]
 http-adapters = ["dep:ureq"]
+
+[[bin]]
+name = "ntkg"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+clap = { version = "4", features = ["derive"], optional = true }
+rusqlite = { version = "0.43" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", optional = true, default-features = false, features = ["json", "tls"] }
