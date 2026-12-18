@@ -1454,16 +1454,31 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+    // Windows defaults the main thread to a 1 MB stack, which unoptimized debug builds can exceed
+    // during `clap::Parser::parse()` + `run(cli)`. Always run on an 8 MB stack thread.
+    let handle = std::thread::Builder::new()
+        .name("ntkg-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            let cli = Cli::parse();
+            match run(cli) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    let se = classify_error(&e);
+                    eprintln!(
+                        "{}",
+                        serde_json::to_string_pretty(&se.to_json())
+                            .unwrap_or_else(|_| se.to_string())
+                    );
+                    ExitCode::from(se.code.exit_code() as u8)
+                }
+            }
+        });
+    match handle {
+        Ok(h) => h.join().unwrap_or_else(|_| ExitCode::from(1)),
         Err(e) => {
-            let se = classify_error(&e);
-            eprintln!(
-                "{}",
-                serde_json::to_string_pretty(&se.to_json()).unwrap_or_else(|_| se.to_string())
-            );
-            ExitCode::from(se.code.exit_code() as u8)
+            eprintln!("failed to spawn main thread: {e}");
+            ExitCode::from(1)
         }
     }
 }

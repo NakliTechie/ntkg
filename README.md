@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.9.1" src="https://img.shields.io/badge/release-v0.9.1-0f172a?style=flat-square"/>
+  <img alt="version 0.9.2" src="https://img.shields.io/badge/release-v0.9.2-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
   <img alt="single binary 3.2 MB" src="https://img.shields.io/badge/binary-3.2%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
