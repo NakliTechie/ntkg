@@ -2499,3 +2499,230 @@ fn e121_bidirectional_lineage_without_subject_key() {
     assert_eq!(capped.versions.len(), 2);
     assert!(capped.truncated);
 }
+
+#[test]
+fn e122_eval_golden_library_api_with_scopes_and_abstention() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item(
+        "ap-1",
+        "project:apollo",
+        "ops",
+        Some("launch_window"),
+        "Apollo Launch Window",
+        "Launch window opens 2026-09-15 from Pad 39A.",
+        "2026-01-01",
+    ))
+    .unwrap();
+
+    let cases = vec![
+        ntkg::GoldenCase {
+            query: "Apollo launch window Pad 39A".into(),
+            as_of: "2026-06-01".into(),
+            known_as_of: None,
+            team: None,
+            user: None,
+            scopes: vec!["project:apollo".into()],
+            category: Some("ops".into()),
+            expected_id: Some("ap-1".into()),
+        },
+        ntkg::GoldenCase {
+            query: "Apollo launch window Pad 39A".into(),
+            as_of: "2026-06-01".into(),
+            known_as_of: None,
+            team: None,
+            user: None,
+            scopes: vec!["project:gemini".into()],
+            category: Some("ops".into()),
+            expected_id: None,
+        },
+    ];
+    let rep = s.eval_golden(&cases).unwrap();
+    assert!(rep.passed);
+    assert_eq!(rep.cases, 2);
+    assert_eq!(rep.positive_cases, 1);
+    assert_eq!(rep.negative_cases, 1);
+    assert!((rep.hit_at_1 - 1.0).abs() < 1e-6);
+    assert!((rep.abstention_accuracy - 1.0).abs() < 1e-6);
+
+    // Empty golden suite must fail closed rather than report passed = true.
+    let err = s.eval_golden(&[]).unwrap_err();
+    assert_eq!(ntkg::classify_error(&err).code, ErrorCode::ValidationError);
+}
+
+#[test]
+fn e123_snapshot_to_creates_standalone_copy_and_refuses_overwrite() {
+    let dir = std::env::temp_dir().join(format!(
+        "ntkg_snap_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("live.sqlite");
+    let snap_path = dir.join("backup.sqlite");
+
+    {
+        let s = Ntkg::open(&src_path).unwrap();
+        s.insert(&item(
+            "s1",
+            "company",
+            "ops",
+            Some("backup"),
+            "Snapshot Policy",
+            "Nightly snapshots via VACUUM INTO.",
+            "2026-01-01",
+        ))
+        .unwrap();
+        s.snapshot_to(&snap_path).unwrap();
+
+        // Refuses to overwrite an existing file.
+        let err = s.snapshot_to(&snap_path).unwrap_err();
+        assert_eq!(ntkg::classify_error(&err).code, ErrorCode::ValidationError);
+    }
+
+    let snap = Ntkg::open(&snap_path).unwrap();
+    let res = snap
+        .retrieve("Snapshot VACUUM", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(res.hits.len(), 1);
+    assert_eq!(res.hits[0].item.id, "s1");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e124_schema_user_version_upgrades_070_and_fails_closed_on_newer() {
+    let dir = std::env::temp_dir().join(format!(
+        "ntkg_uv_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let v070_path = dir.join("v070.sqlite");
+    let future_path = dir.join("future.sqlite");
+
+    // Hand-construct a 0.7.0-schema DB (user_version = 0, no retired_by / decided_by columns).
+    {
+        let conn = rusqlite::Connection::open(&v070_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory_items (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                id TEXT UNIQUE NOT NULL,
+                scope TEXT NOT NULL,
+                category TEXT NOT NULL,
+                subject_key TEXT,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source_doc_id TEXT,
+                source_quote TEXT,
+                source_loc TEXT,
+                effective_from TEXT NOT NULL,
+                retired_at TEXT,
+                recorded_at TEXT NOT NULL,
+                retired_recorded_at TEXT,
+                replaced_by TEXT,
+                updated_by TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                source_trust TEXT NOT NULL DEFAULT 'user_stated',
+                access_count INTEGER NOT NULL DEFAULT 0,
+                last_accessed_at TEXT
+            );
+            INSERT INTO memory_items
+                (id, scope, category, subject_key, title, body, effective_from, recorded_at, updated_by)
+            VALUES
+                ('leg-1', 'company', 'hr', 'pto', 'Legacy PTO', 'Legacy 0.7.0 fact.', '2025-01-01', '2025-01-01', 'hr');",
+        )
+        .unwrap();
+    }
+
+    // Opening with 0.8.0 migrates seamlessly, stamps user_version = SCHEMA_VERSION, and retrieves the legacy fact.
+    {
+        let s = Ntkg::open(&v070_path).unwrap();
+        let res = s
+            .retrieve("Legacy PTO", CallerContext::default(), "2026-01-01", 5)
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert_eq!(res.hits[0].item.id, "leg-1");
+        assert!(res.hits[0].item.retired_by.is_none());
+        assert!(res.hits[0].item.decided_by.is_none());
+    }
+    {
+        let conn = rusqlite::Connection::open(&v070_path).unwrap();
+        let uv: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(uv, ntkg::SCHEMA_VERSION);
+    }
+
+    // A database stamped with a newer user_version must fail closed.
+    {
+        let conn = rusqlite::Connection::open(&future_path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+    let err = Ntkg::open(&future_path).err().expect("newer schema must fail closed");
+    assert_eq!(ntkg::classify_error(&err).code, ErrorCode::ValidationError);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e125_jsonl_roundtrip_preserves_governance_and_actors_and_reads_v07_format() {
+    let mut src = Ntkg::open_in_memory().unwrap();
+    src.add_source("doc-ts", "RFC 3339 source text.", "2026-01-01T08:30:00Z")
+        .unwrap();
+    src.add_alias_bitemporal("pto", "annual leave", "company", Some("2026-02-01T10:00:00Z"))
+        .unwrap();
+    src.insert(&item("a1", "company", "ops", Some("k1"), "Active", "Active body", "2026-01-01"))
+        .unwrap();
+    src.retire_by("a1", "2026-02-01", Some("2026-02-01T09:00:00Z"), Some("ops-lead"))
+        .unwrap();
+    src.insert_with_governance(
+        &item("p1", "company", "ops", Some("k2"), "Pending", "Pending body", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    src.insert_with_governance(
+        &item("r1", "company", "ops", Some("k3"), "Rejected", "Rejected body", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::VerifiedSource,
+    )
+    .unwrap();
+    src.reject_by("r1", Some("reviewer-1")).unwrap();
+
+    let mut buf = Vec::new();
+    src.export_jsonl(&mut buf).unwrap();
+
+    let mut dst = Ntkg::open_in_memory().unwrap();
+    let rep = dst
+        .import_jsonl(std::io::Cursor::new(&buf), ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.items_imported, 3);
+
+    let a1 = dst.get("a1").unwrap().item;
+    assert_eq!(a1.retired_by.as_deref(), Some("ops-lead"));
+    let p1 = dst.get("p1").unwrap().item;
+    assert_eq!(p1.status, ntkg::FactStatus::Pending);
+    assert_eq!(p1.source_trust, ntkg::SourceTrust::ExternalExtract);
+    let r1 = dst.get("r1").unwrap().item;
+    assert_eq!(r1.status, ntkg::FactStatus::Rejected);
+    assert_eq!(r1.source_trust, ntkg::SourceTrust::VerifiedSource);
+    assert_eq!(r1.decided_by.as_deref(), Some("reviewer-1"));
+
+    // Legacy v0.7 JSONL without status/source_trust/retired_by/decided_by still imports cleanly.
+    let v07_line = r#"{"kind":"item","id":"old-jsonl","scope":"company","category":"ops","title":"Old","body":"Body","effective_from":"2026-01-01","updated_by":"bot"}"#;
+    let rep2 = dst
+        .import_jsonl(std::io::Cursor::new(v07_line.as_bytes()), ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep2.items_imported, 1);
+    let old = dst.get("old-jsonl").unwrap().item;
+    assert_eq!(old.status, ntkg::FactStatus::Active);
+    assert_eq!(old.source_trust, ntkg::SourceTrust::UserStated);
+}

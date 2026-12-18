@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.7.0" src="https://img.shields.io/badge/release-v0.7.0-0f172a?style=flat-square"/>
+  <img alt="version 0.8.0" src="https://img.shields.io/badge/release-v0.8.0-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
   <img alt="single binary 3.2 MB" src="https://img.shields.io/badge/binary-3.2%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
@@ -22,8 +22,9 @@
 |---|---|
 | crates.io CLI | `cargo install ntkg` |
 | Prebuilt binary | Download macOS, Linux, or Windows archives + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NakliTechie/ntkg/releases) |
-| Rust crate | `ntkg = "0.7"` |
-| Optional embeddings | `ntkg = { version = "0.7", features = ["http-adapters"] }` |
+| Rust crate (default) | `ntkg = "0.8"` |
+| Embed with custom SQLite / SQLCipher | `ntkg = { version = "0.8", default-features = false }` + `Ntkg::from_connection(conn)` |
+| Optional embeddings | `ntkg = { version = "0.8", features = ["http-adapters"] }` |
 
 Run `ntkg` against any `.sqlite` path; it initializes the schema automatically, writes facts with valid and transaction dates, and serves the same 18 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp` (or generate ready-to-drop config with `ntkg init-hooks claude|cursor|codex`), or run your first write and query:
 
@@ -54,13 +55,13 @@ Reproduce with `ntkg bench --facts 10000 --queries 200 && ntkg bench --facts 100
 
 Bi-temporal means every fact and edge records two independent timelines: **valid time** (when a fact was true in the real world) and **transaction time** (when it was written to the database), so you can query both what is true today and what the system believed on any past date.
 
-When HR updates a policy on April 5 retroactive to April 1, insert the replacement with `--effective-from 2026-04-01 --recorded-at 2026-04-05 --conflict-policy auto-supersede`, passing `--expected-active-id hr-2025` to serialize concurrent writers with `BEGIN IMMEDIATE`. Query `--as-of 2026-04-15 --known-as-of 2026-04-02` to reconstruct what the store held before April 5, `--known-as-of 2026-04-06` to read the updated rule, `ntkg history --key annual_leave` for the full chain, and `ntkg diff --since 2026-04-01 --until 2026-04-10` to audit changes.
+When HR updates a policy on April 5 retroactive to April 1, insert the replacement with `--effective-from 2026-04-01 --recorded-at 2026-04-05T10:04:00Z --conflict-policy auto-supersede`, passing `--expected-active-id hr-2025` to serialize concurrent writers with `BEGIN IMMEDIATE`. Query `--as-of 2026-04-15 --known-as-of 2026-04-02` (bare dates expand to `T23:59:59Z`) to reconstruct what the store held before April 5, `--known-as-of 2026-04-06` to read the updated rule, `ntkg history --key annual_leave` or `lineage(id)` for the full chain, and `ntkg diff --since 2026-04-01 --until 2026-04-10` to audit changes.
 
 ## Verify quotes and filter scopes
 
 Register a verbatim document with `ntkg source --doc-id handbook --content "..." --recorded-at 2026-01-01`; registered documents refuse silent overwrites unless `--replace` is passed. Every fact or edge citing that `doc_id` with `--source-quote` is checked verbatim and rejected with exit code `2` (`quote_mismatch`) on mismatch (unregistered `doc_id`s remain lightweight references).
 
-Tag facts and aliases with `company`, `dept:<team>`, or `user:<id>`. Retrieval enforces caller scopes across FTS5 matches, punctuation-preserving alias expansion, and 1–3 hop `WITH RECURSIVE` traversals; pass `--lock-team` or `--lock-user` to `ntkg mcp` when you want server-enforced isolation instead of caller-supplied scope filters.
+Tag facts and aliases with `company` or any lowercase `<kind>:<id>` scope (`dept:eng`, `user:alice`, `project:apollo`, `room:ops`). Retrieval enforces caller scope lists (`--scope` / `CallerContext.scopes`) via `json_each` across FTS5 matches, punctuation-preserving alias expansion, hybrid vectors, and 1–3 hop `WITH RECURSIVE` traversals; pass `--lock-team` or `--lock-user` to `ntkg mcp` when you want server-enforced isolation instead of caller-supplied scope filters.
 
 ## Commands
 
@@ -95,7 +96,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 187 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 200 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 

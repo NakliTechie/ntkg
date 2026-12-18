@@ -33,12 +33,16 @@ pub use manifest::{manifest, TOOL_NAMES};
 pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
 pub use types::{
     AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
-    ConflictQueueReport, DetailLevel, DiffReport, FactStatus, HistoryReport, ImportReport,
-    InsertOutcome, ItemDetail, ItemEdits, ItemFilter, JsonlRecord, ListResult, MemoryAlias,
-    MemoryEdge, MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit,
-    RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc,
-    SourceRecord, SourceTrust, StoreStats,
+    ConflictQueueReport, DetailLevel, DiffReport, FactStatus, GoldenCase, GoldenFailure,
+    GoldenReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail, ItemEdits, ItemFilter,
+    JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem, MergeOutcome,
+    NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit, RetireOutcome, RetrievalHit,
+    RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc, SourceRecord, SourceTrust,
+    StoreStats,
 };
+
+/// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
+pub const SCHEMA_VERSION: i32 = 8;
 
 const CONTROL: &[&str] = &[
     "<|", "|>", "<think>", "</think>", "<start_of_turn>", "<end_of_turn>",
@@ -366,6 +370,18 @@ fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
 impl Ntkg {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        // Fail closed before mutating persistent DB headers (e.g. journal_mode = WAL) on newer schemas.
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version > SCHEMA_VERSION {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "database schema version {user_version} is newer than this ntkg binary (supports up to {SCHEMA_VERSION})"
+                ),
+                "Upgrade ntkg before opening this database.",
+            )
+            .into());
+        }
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -414,7 +430,42 @@ impl Ntkg {
         Ok(())
     }
 
+    /// Write a consistent, standalone, compacted SQLite snapshot to `path` via `VACUUM INTO`.
+    /// Fails closed if `path` already exists so backups never overwrite silently.
+    pub fn snapshot_to(&self, path: &Path) -> Result<()> {
+        if path.exists() {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("snapshot destination \"{}\" already exists", path.display()),
+                "Choose a new file path that does not already exist.",
+            )
+            .into());
+        }
+        let path_str = path.to_str().ok_or_else(|| {
+            NtkgError::new(
+                ErrorCode::ValidationError,
+                "snapshot path is not valid UTF-8",
+                "Pass a valid UTF-8 file path to `snapshot_to`.",
+            )
+        })?;
+        self.conn.execute("VACUUM INTO ?1", params![path_str])?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
+        let user_version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version > SCHEMA_VERSION {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "database schema version {user_version} is newer than this ntkg binary (supports up to {SCHEMA_VERSION})"
+                ),
+                "Upgrade ntkg before opening this database.",
+            )
+            .into());
+        }
         self.conn.execute_batch(
             "
             PRAGMA foreign_keys = ON;
@@ -650,6 +701,11 @@ impl Ntkg {
             "INSERT INTO memory_fts(memory_fts, rank) VALUES('rank', 'bm25(10.0, 1.0, 2.0)')",
             [],
         )?;
+
+        if user_version < SCHEMA_VERSION {
+            self.conn
+                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
 
         Ok(())
     }
@@ -2390,7 +2446,7 @@ impl Ntkg {
                 JsonlRecord::Source(src) => {
                     let doc_id = sanitize(&src.doc_id, "doc_id")?;
                     let content = sanitize(&src.content, "content")?;
-                    let rec_at = validate_date(&src.recorded_at, "recorded_at")?;
+                    let rec_at = validate_record_time(&src.recorded_at, "recorded_at")?;
                     let digest = sha256::sha256_hex(content.as_bytes());
                     tx.execute(
                         "INSERT OR REPLACE INTO memory_sources (doc_id, sha256, content, recorded_at)
@@ -2399,20 +2455,76 @@ impl Ntkg {
                     )?;
                     report.sources_imported += 1;
                 }
-                JsonlRecord::Item(item) => {
-                    let c = clean_new_item(&item)?;
-                    let out = insert_checked_tx(&tx, &c, policy, None)?;
+                JsonlRecord::Item(jitem) => {
+                    let c = clean_new_item(&jitem.item)?;
+                    let status = jitem.status.unwrap_or(FactStatus::Active);
+                    let trust = jitem.source_trust.unwrap_or(SourceTrust::UserStated);
+                    let ret_by = sanitize_opt(&jitem.retired_by, "retired_by")?;
+                    let dec_by = sanitize_opt(&jitem.decided_by, "decided_by")?;
+                    if status == FactStatus::Active {
+                        let out = insert_checked_tx_with_trust(&tx, &c, policy, None, trust)?;
+                        report.conflicts.extend(out.conflicts);
+                        report.superseded_ids.extend(out.superseded_ids);
+                    } else {
+                        validate_category_rule_tx(&tx, &c)?;
+                        verify_quote_against_source(
+                            &tx,
+                            c.source_doc_id.as_deref(),
+                            c.source_quote.as_deref(),
+                        )?;
+                        tx.execute(
+                            "INSERT INTO memory_items
+                                (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
+                                 effective_from, retired_at, recorded_at, retired_recorded_at, replaced_by, updated_by,
+                                 status, source_trust)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                            params![
+                                c.id, c.scope, c.category, c.subject_key, c.title, c.body,
+                                c.source_doc_id, c.source_quote, c.source_loc,
+                                c.effective_from, c.retired_at, c.recorded_at, c.retired_recorded_at, c.replaced_by,
+                                c.updated_by, status.as_str(), trust.as_str()
+                            ],
+                        )?;
+                        let rowid = tx.last_insert_rowid();
+                        tx.execute(
+                            "INSERT INTO memory_fts (rowid, title, body, category) VALUES (?1, ?2, ?3, ?4)",
+                            params![rowid, c.title, c.body, c.category],
+                        )?;
+                    }
+                    if ret_by.is_some() || dec_by.is_some() {
+                        tx.execute(
+                            "UPDATE memory_items
+                                SET retired_by = COALESCE(?2, retired_by),
+                                    decided_by = COALESCE(?3, decided_by)
+                              WHERE id = ?1",
+                            params![c.id, ret_by, dec_by],
+                        )?;
+                    }
                     report.items_imported += 1;
-                    report.conflicts.extend(out.conflicts);
-                    report.superseded_ids.extend(out.superseded_ids);
                 }
                 JsonlRecord::Alias(alias) => {
                     let a = sanitize(&alias.alias, "alias")?.to_lowercase();
                     let can = sanitize(&alias.canonical, "canonical")?;
                     let sc = normalize_scope(&alias.scope)?;
+                    let rec = match alias.recorded_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => validate_record_time(r, "recorded_at")?,
+                        _ => "0001-01-01".to_string(),
+                    };
+                    let ret = match alias.retired_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
+                        _ => None,
+                    };
+                    let ret_rec = match alias.retired_recorded_at.as_deref() {
+                        Some(r) if !r.trim().is_empty() => {
+                            Some(validate_record_time(r, "retired_recorded_at")?)
+                        }
+                        _ => ret.clone(),
+                    };
                     tx.execute(
-                        "INSERT OR REPLACE INTO memory_aliases (alias_lower, canonical, scope) VALUES (?1, ?2, ?3)",
-                        params![a, can, sc],
+                        "INSERT OR REPLACE INTO memory_aliases
+                            (alias_lower, canonical, scope, recorded_at, retired_at, retired_recorded_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![a, can, sc, rec, ret, ret_rec],
                     )?;
                     report.aliases_imported += 1;
                 }
@@ -2426,11 +2538,13 @@ impl Ntkg {
                         _ => None,
                     };
                     let rec_at = match edge.recorded_at.as_deref() {
-                        Some(r) if !r.trim().is_empty() => validate_date(r, "recorded_at")?,
+                        Some(r) if !r.trim().is_empty() => validate_record_time(r, "recorded_at")?,
                         _ => eff.clone(),
                     };
                     let ret_rec = match edge.retired_recorded_at.as_deref() {
-                        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_recorded_at")?),
+                        Some(r) if !r.trim().is_empty() => {
+                            Some(validate_record_time(r, "retired_recorded_at")?)
+                        }
                         _ => ret.clone(),
                     };
                     let sdoc = sanitize_opt(&edge.source_doc_id, "source_doc_id")?;
@@ -2490,35 +2604,45 @@ impl Ntkg {
         let mut stmt = self.conn.prepare(&sql)?;
         for row in stmt.query_map([], row_to_item)? {
             let it = row?;
-            let rec = JsonlRecord::Item(NewMemoryItem {
-                id: it.id,
-                scope: it.scope,
-                category: it.category,
-                subject_key: it.subject_key,
-                title: it.title,
-                body: it.body,
-                source_doc_id: it.source_doc_id,
-                source_quote: it.source_quote,
-                source_loc: it.source_loc,
-                effective_from: it.effective_from,
-                recorded_at: Some(it.recorded_at),
-                retired_at: it.retired_at,
-                retired_recorded_at: it.retired_recorded_at,
-                replaced_by: it.replaced_by,
-                updated_by: it.updated_by,
+            let rec = JsonlRecord::Item(JsonlItem {
+                item: NewMemoryItem {
+                    id: it.id,
+                    scope: it.scope,
+                    category: it.category,
+                    subject_key: it.subject_key,
+                    title: it.title,
+                    body: it.body,
+                    source_doc_id: it.source_doc_id,
+                    source_quote: it.source_quote,
+                    source_loc: it.source_loc,
+                    effective_from: it.effective_from,
+                    recorded_at: Some(it.recorded_at),
+                    retired_at: it.retired_at,
+                    retired_recorded_at: it.retired_recorded_at,
+                    replaced_by: it.replaced_by,
+                    updated_by: it.updated_by,
+                },
+                status: Some(it.status),
+                source_trust: Some(it.source_trust),
+                retired_by: it.retired_by,
+                decided_by: it.decided_by,
             });
             writeln!(writer, "{}", serde_json::to_string(&rec)?)?;
             count += 1;
         }
 
         let mut astmt = self.conn.prepare(
-            "SELECT alias_lower, canonical, scope FROM memory_aliases ORDER BY scope, alias_lower",
+            "SELECT alias_lower, canonical, scope, recorded_at, retired_at, retired_recorded_at
+               FROM memory_aliases ORDER BY scope, alias_lower",
         )?;
         for row in astmt.query_map([], |r| {
             Ok(MemoryAlias {
                 alias: r.get(0)?,
                 canonical: r.get(1)?,
                 scope: r.get(2)?,
+                recorded_at: r.get(3)?,
+                retired_at: r.get(4)?,
+                retired_recorded_at: r.get(5)?,
             })
         })? {
             let rec = JsonlRecord::Alias(row?);
@@ -2564,6 +2688,96 @@ impl Ntkg {
             missing_terms: res.missing_terms,
             expanded_aliases: res.expanded_aliases,
             hit_count: res.hits.len(),
+        })
+    }
+
+    /// Evaluate a slice of golden retrieval/abstention cases against this store, returning
+    /// Hit@1, Hit@3, MRR, abstention accuracy, and structured per-case failures.
+    pub fn eval_golden(&self, cases: &[GoldenCase]) -> Result<GoldenReport> {
+        if cases.is_empty() {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "golden eval requires at least one case",
+                "Provide one or more JSONL cases to `eval_golden`.",
+            )
+            .into());
+        }
+        let mut pos = 0usize;
+        let mut neg = 0usize;
+        let mut hit1 = 0usize;
+        let mut hit3 = 0usize;
+        let mut mrr_sum = 0.0f64;
+        let mut neg_ok = 0usize;
+        let mut failures = Vec::new();
+
+        for (idx, c) in cases.iter().enumerate() {
+            let res = self.retrieve_bitemporal(
+                &c.query,
+                CallerContext {
+                    team: c.team.as_deref(),
+                    user: c.user.as_deref(),
+                    category: c.category.as_deref(),
+                    scopes: &c.scopes,
+                },
+                &c.as_of,
+                c.known_as_of.as_deref(),
+                2,
+                5,
+                None,
+            )?;
+            let ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
+            match c.expected_id.as_deref() {
+                Some(exp) => {
+                    pos += 1;
+                    if ids.first().copied() == Some(exp) {
+                        hit1 += 1;
+                    } else {
+                        failures.push(GoldenFailure {
+                            index: idx,
+                            query: c.query.clone(),
+                            expected: Some(exp.to_string()),
+                            got_top: ids.first().map(|s| (*s).to_string()),
+                        });
+                    }
+                    if ids.iter().take(3).any(|&id| id == exp) {
+                        hit3 += 1;
+                    }
+                    if let Some(rank) = ids.iter().position(|&id| id == exp) {
+                        mrr_sum += 1.0 / (rank + 1) as f64;
+                    }
+                }
+                None => {
+                    neg += 1;
+                    if !res.answerable {
+                        neg_ok += 1;
+                    } else {
+                        failures.push(GoldenFailure {
+                            index: idx,
+                            query: c.query.clone(),
+                            expected: None,
+                            got_top: ids.first().map(|s| (*s).to_string()),
+                        });
+                    }
+                }
+            }
+        }
+
+        let hit_at_1 = if pos > 0 { hit1 as f64 / pos as f64 } else { 1.0 };
+        let hit_at_3 = if pos > 0 { hit3 as f64 / pos as f64 } else { 1.0 };
+        let mrr = if pos > 0 { mrr_sum / pos as f64 } else { 1.0 };
+        let abstention_accuracy = if neg > 0 { neg_ok as f64 / neg as f64 } else { 1.0 };
+        let passed = failures.is_empty();
+        Ok(GoldenReport {
+            mode: "golden".to_string(),
+            cases: pos + neg,
+            positive_cases: pos,
+            negative_cases: neg,
+            hit_at_1: (hit_at_1 * 10000.0).round() / 10000.0,
+            hit_at_3: (hit_at_3 * 10000.0).round() / 10000.0,
+            mrr: (mrr * 10000.0).round() / 10000.0,
+            abstention_accuracy: (abstention_accuracy * 10000.0).round() / 10000.0,
+            passed,
+            failures,
         })
     }
 
@@ -3689,15 +3903,6 @@ fn validate_edge_category_rule(conn: &Connection, from_id: &str, rel_type: &str)
         }
     }
     Ok(())
-}
-
-fn insert_checked_tx(
-    tx: &rusqlite::Transaction<'_>,
-    c: &CleanItem,
-    policy: ConflictPolicy,
-    expected_active_id: Option<&str>,
-) -> Result<InsertOutcome> {
-    insert_checked_tx_with_trust(tx, c, policy, expected_active_id, SourceTrust::UserStated)
 }
 
 fn insert_checked_tx_with_trust(

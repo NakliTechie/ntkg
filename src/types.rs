@@ -169,6 +169,12 @@ pub struct MemoryAlias {
     pub alias: String,
     pub canonical: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_recorded_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -338,12 +344,27 @@ pub struct RetrieveOptions {
     pub boost_salience: bool,
 }
 
+/// Lossless JSONL item wrapper carrying governance and actor audit fields alongside `NewMemoryItem`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JsonlItem {
+    #[serde(flatten)]
+    pub item: NewMemoryItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<FactStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_trust: Option<SourceTrust>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+}
+
 /// Typed JSONL record for lossless bulk import and export.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JsonlRecord {
     Source(SourceRecord),
-    Item(NewMemoryItem),
+    Item(JsonlItem),
     Alias(MemoryAlias),
     Edge(MemoryEdge),
 }
@@ -392,6 +413,52 @@ pub struct CallerContext<'a> {
     pub category: Option<&'a str>,
     /// Additional explicit scopes (e.g. `dept:eng`, `project:apollo`, `room:ops`) checked via `json_each`.
     pub scopes: &'a [String],
+}
+
+fn default_golden_as_of() -> String {
+    "2099-12-31".to_string()
+}
+
+/// One golden retrieval evaluation case for `Ntkg::eval_golden`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GoldenCase {
+    pub query: String,
+    #[serde(default = "default_golden_as_of")]
+    pub as_of: String,
+    #[serde(default)]
+    pub known_as_of: Option<String>,
+    #[serde(default)]
+    pub team: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub expected_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GoldenFailure {
+    pub index: usize,
+    pub query: String,
+    pub expected: Option<String>,
+    pub got_top: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GoldenReport {
+    pub mode: String,
+    pub cases: usize,
+    pub positive_cases: usize,
+    pub negative_cases: usize,
+    pub hit_at_1: f64,
+    pub hit_at_3: f64,
+    pub mrr: f64,
+    pub abstention_accuracy: f64,
+    pub passed: bool,
+    pub failures: Vec<GoldenFailure>,
 }
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.
