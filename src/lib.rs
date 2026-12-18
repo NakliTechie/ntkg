@@ -13,8 +13,11 @@
 //! - Optional pluggable `SemanticReranker` trait for Tier-3 embedding fallback without ML dependencies.
 
 pub mod error;
+#[cfg(feature = "llm-extract")]
+pub mod extract;
 pub mod manifest;
 pub mod markdown;
+pub mod rdf;
 #[cfg(feature = "http-adapters")]
 pub mod rerank;
 mod sha256;
@@ -31,14 +34,15 @@ use serde_json::{json, Value};
 pub use error::{classify_error, ErrorCode, NtkgError};
 pub use manifest::{manifest, TOOL_NAMES};
 pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
+pub use rdf::{TtlExportReport, TtlImportReport};
 pub use types::{
     AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
-    ConflictQueueReport, DetailLevel, DiffReport, FactStatus, GoldenCase, GoldenFailure,
-    GoldenReport, GraphEmbedReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail,
-    ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge,
+    ConflictQueueReport, DetailLevel, DiffReport, ExtractIngestReport, FactStatus, GoldenCase,
+    GoldenFailure, GoldenReport, GraphEmbedReport, HistoryReport, ImportReport, InsertOutcome,
+    ItemDetail, ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge,
     MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, PurgeReport, RejectOutcome,
     RelatedHit, RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport,
-    SemanticReranker, SourceDoc, SourceRecord, SourceTrust, StoreStats,
+    SemanticReranker, SourceDoc, SourceRecord, SourceTrust, StagedNote, StoreStats,
 };
 
 /// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
@@ -559,6 +563,7 @@ impl Ntkg {
         let items_deleted = tx.execute("DELETE FROM memory_items WHERE scope = ?1", params![sc])?;
         let aliases_deleted =
             tx.execute("DELETE FROM memory_aliases WHERE scope = ?1", params![sc])?;
+        let _ = tx.execute("DELETE FROM memory_staging WHERE scope = ?1", params![sc])?;
 
         // Delete source documents ONLY if no remaining item or edge still cites them.
         let mut sources_deleted = 0usize;
@@ -1045,6 +1050,18 @@ impl Ntkg {
                 require_source_quote INTEGER NOT NULL DEFAULT 0,
                 allowed_rel_types TEXT
             );
+
+            CREATE TABLE IF NOT EXISTS memory_staging (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                source_doc_id TEXT,
+                author TEXT NOT NULL,
+                recorded_at TEXT NOT NULL,
+                content TEXT NOT NULL,
+                distilled INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_staging_scope_distilled
+                ON memory_staging(scope, distilled, recorded_at);
 
             CREATE TABLE IF NOT EXISTS memory_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4008,6 +4025,135 @@ impl Ntkg {
             edges_used,
             hops,
             alpha,
+        })
+    }
+
+    /// Buffer a raw session note in `memory_staging` prior to distillation into `pending` facts.
+    pub fn stage_note(
+        &self,
+        scope: &str,
+        content: &str,
+        author: &str,
+        recorded_at: &str,
+        source_doc_id: Option<&str>,
+    ) -> Result<StagedNote> {
+        let sc = normalize_scope(scope)?;
+        let body = sanitize(content, "content")?;
+        let who = sanitize(author, "author")?;
+        let rec = validate_record_time(recorded_at, "recorded_at")?;
+        let sdoc = sanitize_opt(&source_doc_id.map(ToString::to_string), "source_doc_id")?;
+        self.conn.execute(
+            "INSERT INTO memory_staging (scope, source_doc_id, author, recorded_at, content, distilled)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+            params![sc, sdoc, who, rec, body],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(StagedNote {
+            id,
+            scope: sc,
+            source_doc_id: sdoc,
+            author: who,
+            recorded_at: rec,
+            content: body,
+            distilled: false,
+        })
+    }
+
+    /// List buffered notes from `memory_staging`, optionally filtered by `scope`.
+    pub fn list_staged(
+        &self,
+        scope: Option<&str>,
+        include_distilled: bool,
+        limit: usize,
+    ) -> Result<Vec<StagedNote>> {
+        let sc = match scope {
+            Some(s) => Some(normalize_scope(s)?),
+            None => None,
+        };
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT) as i64;
+        let inc = if include_distilled { 1i64 } else { 0i64 };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, scope, source_doc_id, author, recorded_at, content, distilled
+               FROM memory_staging
+              WHERE (?1 IS NULL OR scope = ?1)
+                AND (?2 = 1 OR distilled = 0)
+              ORDER BY recorded_at ASC, id ASC
+              LIMIT ?3",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![sc, inc, cap], |r| {
+            Ok(StagedNote {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                source_doc_id: r.get(2)?,
+                author: r.get(3)?,
+                recorded_at: r.get(4)?,
+                content: r.get(5)?,
+                distilled: r.get::<_, i64>(6)? != 0,
+            })
+        })? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Mark staged note IDs as distilled after their facts have been extracted.
+    pub fn mark_staged_distilled(&mut self, ids: &[i64]) -> Result<usize> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = 0usize;
+        for &id in ids {
+            changed += tx.execute(
+                "UPDATE memory_staging SET distilled = 1 WHERE id = ?1 AND distilled = 0",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Delete staged notes (optionally filtered to one `scope` and/or only `distilled` rows).
+    pub fn clear_staged(&self, scope: Option<&str>, only_distilled: bool) -> Result<usize> {
+        let sc = match scope {
+            Some(s) => Some(normalize_scope(s)?),
+            None => None,
+        };
+        let only_d = if only_distilled { 1i64 } else { 0i64 };
+        let n = self.conn.execute(
+            "DELETE FROM memory_staging
+              WHERE (?1 IS NULL OR scope = ?1)
+                AND (?2 = 0 OR distilled = 1)",
+            params![sc, only_d],
+        )?;
+        Ok(n)
+    }
+
+    /// Safely ingest LLM-extracted drafts as `FactStatus::Pending` + `SourceTrust::ExternalExtract`.
+    /// Drafts that fail control-token sanitization, category rules, or verbatim SHA-256 quote
+    /// verification are rejected individually without aborting valid drafts in the batch.
+    pub fn ingest_extracted_drafts(
+        &mut self,
+        drafts: &[NewMemoryItem],
+    ) -> Result<ExtractIngestReport> {
+        let mut inserted_ids = Vec::new();
+        let mut rejected_drafts = Vec::new();
+        for draft in drafts {
+            match self.insert_with_governance(
+                draft,
+                ConflictPolicy::Warn,
+                None,
+                FactStatus::Pending,
+                SourceTrust::ExternalExtract,
+            ) {
+                Ok(_) => inserted_ids.push(draft.id.clone()),
+                Err(e) => rejected_drafts.push(format!("{}: {e}", draft.id)),
+            }
+        }
+        Ok(ExtractIngestReport {
+            pending_inserted: inserted_ids.len(),
+            inserted_ids,
+            rejected_drafts,
         })
     }
 

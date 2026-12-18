@@ -318,6 +318,26 @@ enum Cmd {
         /// Optional path to a JSONL file of golden Q&A regression cases to run against `--db`.
         #[arg(long)] golden: Option<PathBuf>,
     },
+    /// Buffer, list, or clear raw session notes in `memory_staging` prior to distillation.
+    Stage {
+        #[arg(long, default_value = "company")] scope: String,
+        #[arg(long)] content: Option<String>,
+        #[arg(long, default_value = "cli")] author: String,
+        #[arg(long)] recorded_at: Option<String>,
+        #[arg(long)] source_doc_id: Option<String>,
+        #[arg(long)] list: bool,
+        #[arg(long)] include_distilled: bool,
+        #[arg(long)] clear_distilled: bool,
+    },
+    /// Export all facts and edges as RDF-Turtle (`text/turtle`, `-` for stdout).
+    ExportTtl {
+        #[arg(long, default_value = "-")] file: String,
+    },
+    /// Import RDF-Turtle (`text/turtle`) facts and edges (`-` for stdin).
+    ImportTtl {
+        #[arg(long, default_value = "-")] file: String,
+        #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+    },
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp {
         /// Optional server-bound team scope enforced on retrieval/listing calls.
@@ -1442,6 +1462,57 @@ fn run(cli: Cli) -> Result<()> {
             conflict_policy,
         } => {
             let rep = store.import_okf_dir(&dir, conflict_policy.into())?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Cmd::Stage {
+            scope,
+            content,
+            author,
+            recorded_at,
+            source_doc_id,
+            list,
+            include_distilled,
+            clear_distilled,
+        } => {
+            if clear_distilled {
+                let cleared = store.clear_staged(Some(&scope), true)?;
+                println!("{}", json!({ "ok": true, "cleared": cleared }));
+            } else if list || content.is_none() {
+                let notes = store.list_staged(Some(&scope), include_distilled, 50)?;
+                println!("{}", serde_json::to_string_pretty(&notes)?);
+            } else {
+                let rec = recorded_at.as_deref().unwrap_or("2026-01-01");
+                let note = store.stage_note(
+                    &scope,
+                    content.as_deref().unwrap_or(""),
+                    &author,
+                    rec,
+                    source_doc_id.as_deref(),
+                )?;
+                println!("{}", serde_json::to_string_pretty(&note)?);
+            }
+        }
+        Cmd::ExportTtl { file } => {
+            let rep = if file == "-" {
+                store.export_ttl(io::stdout().lock())?
+            } else {
+                let f = File::create(&file)?;
+                store.export_ttl(BufWriter::new(f))?
+            };
+            if file != "-" {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
+        }
+        Cmd::ImportTtl {
+            file,
+            conflict_policy,
+        } => {
+            let rep = if file == "-" {
+                store.import_ttl(io::stdin().lock(), conflict_policy.into())?
+            } else {
+                let f = File::open(&file)?;
+                store.import_ttl(BufReader::new(f), conflict_policy.into())?
+            };
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Mcp {

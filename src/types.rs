@@ -504,6 +504,27 @@ pub struct GraphEmbedReport {
     pub alpha: f32,
 }
 
+/// One raw session note buffered in `memory_staging` before distillation into `pending` facts.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedNote {
+    pub id: i64,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_doc_id: Option<String>,
+    pub author: String,
+    pub recorded_at: String,
+    pub content: String,
+    pub distilled: bool,
+}
+
+/// Report returned by `Ntkg::ingest_extracted_drafts`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtractIngestReport {
+    pub pending_inserted: usize,
+    pub inserted_ids: Vec<String>,
+    pub rejected_drafts: Vec<String>,
+}
+
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.
 /// Implement this trait to plug in a local embedder (e.g. EmbeddingGemma) or remote endpoint
 /// without adding ML dependencies to `ntkg`'s deterministic core.

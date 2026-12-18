@@ -3358,3 +3358,138 @@ fn e133_propagate_embeddings_boosts_1hop_recall_and_blocks_cross_tenant_leak() {
         .unwrap();
     assert!(leak_check.hits.is_empty());
 }
+
+#[test]
+fn e134_staging_buffer_stage_list_distill_and_clear() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let n1 = s
+        .stage_note(
+            "project:apollo",
+            "Discussed launch checklist and valve inspection.",
+            "alice",
+            "2026-03-01T10:00:00Z",
+            Some("mtg-1"),
+        )
+        .unwrap();
+    let n2 = s
+        .stage_note(
+            "dept:hr",
+            "Updated leave carryover note.",
+            "bob",
+            "2026-03-01T11:00:00Z",
+            None,
+        )
+        .unwrap();
+    assert!(!n1.distilled);
+
+    let apollo_only = s.list_staged(Some("project:apollo"), false, 20).unwrap();
+    assert_eq!(apollo_only.len(), 1);
+    assert_eq!(apollo_only[0].id, n1.id);
+
+    assert_eq!(s.mark_staged_distilled(&[n1.id]).unwrap(), 1);
+    assert!(s.list_staged(Some("project:apollo"), false, 20).unwrap().is_empty());
+    assert_eq!(s.list_staged(Some("project:apollo"), true, 20).unwrap().len(), 1);
+
+    assert_eq!(s.clear_staged(Some("project:apollo"), true).unwrap(), 1);
+    assert!(s.list_staged(Some("project:apollo"), true, 20).unwrap().is_empty());
+    // dept:hr note untouched
+    assert_eq!(s.list_staged(Some("dept:hr"), false, 20).unwrap()[0].id, n2.id);
+}
+
+#[test]
+fn e135_ingest_extracted_drafts_enforces_pending_external_trust_and_quote_checks() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.add_source("doc-1", "Staff receive 20 days annual leave per year.", "2026-01-01")
+        .unwrap();
+
+    let mut good = item(
+        "ext-good",
+        "company",
+        "hr",
+        Some("pto"),
+        "Leave",
+        "Staff receive 20 days annual leave.",
+        "2026-01-01",
+    );
+    good.source_doc_id = Some("doc-1".into());
+    good.source_quote = Some("20 days annual leave".into());
+
+    let mut hallucinated = item(
+        "ext-bad",
+        "company",
+        "hr",
+        Some("pto"),
+        "Fake Leave",
+        "Staff receive 99 days annual leave.",
+        "2026-01-01",
+    );
+    hallucinated.source_doc_id = Some("doc-1".into());
+    hallucinated.source_quote = Some("99 days annual leave".into());
+
+    let rep = s.ingest_extracted_drafts(&[good, hallucinated]).unwrap();
+    assert_eq!(rep.pending_inserted, 1);
+    assert_eq!(rep.inserted_ids, vec!["ext-good"]);
+    assert_eq!(rep.rejected_drafts.len(), 1);
+
+    let saved = s.get("ext-good").unwrap().item;
+    assert_eq!(saved.status, ntkg::FactStatus::Pending);
+    assert_eq!(saved.source_trust, ntkg::SourceTrust::ExternalExtract);
+    assert!(s.get("ext-bad").is_err());
+}
+
+#[test]
+fn e136_rdf_turtle_export_import_roundtrip_preserves_governance_and_edges() {
+    let mut src = Ntkg::open_in_memory().unwrap();
+    let mut f1 = item(
+        "ttl-1",
+        "project:apollo",
+        "ops",
+        Some("launch"),
+        "Launch \"Alpha\"",
+        "Line one.\nLine two.",
+        "2026-01-01",
+    );
+    f1.recorded_at = Some("2026-01-02T09:00:00Z".into());
+    src.insert(&f1).unwrap();
+    src.insert_with_governance(
+        &item("ttl-2", "company", "ops", None, "Pending Node", "Body", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    src.add_edge(&MemoryEdge {
+        from_id: "ttl-1".into(),
+        rel_type: "depends_on".into(),
+        to_id: "ttl-2".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: Some("2026-01-02T09:00:00Z".into()),
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let exp = src.export_ttl(&mut buf).unwrap();
+    assert_eq!(exp.items_exported, 2);
+    assert_eq!(exp.edges_exported, 1);
+
+    let mut dst = Ntkg::open_in_memory().unwrap();
+    let imp = dst
+        .import_ttl(std::io::Cursor::new(&buf), ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(imp.items_imported, 2);
+    assert_eq!(imp.edges_imported, 1);
+
+    let d1 = dst.get("ttl-1").unwrap();
+    assert_eq!(d1.item.title, "Launch \"Alpha\"");
+    assert_eq!(d1.item.body, "Line one.\nLine two.");
+    assert_eq!(d1.outgoing_edges.len(), 1);
+    let d2 = dst.get("ttl-2").unwrap().item;
+    assert_eq!(d2.status, ntkg::FactStatus::Pending);
+    assert_eq!(d2.source_trust, ntkg::SourceTrust::ExternalExtract);
+}

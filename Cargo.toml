@@ -14,6 +14,7 @@ default = ["bundled", "cli"]
 bundled = ["rusqlite/bundled"]
 cli = ["dep:clap"]
 http-adapters = ["dep:ureq"]
+llm-extract = ["http-adapters"]
 
 [[bin]]
 name = "ntkg"
