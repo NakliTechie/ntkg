@@ -222,6 +222,8 @@ enum Cmd {
         query: String,
         #[arg(long)] team: Option<String>,
         #[arg(long)] user: Option<String>,
+        /// Additional caller scopes (repeatable, e.g. `--scope project:apollo --scope room:ops`).
+        #[arg(long = "scope")] scopes: Vec<String>,
         #[arg(long)] category: Option<String>,
         #[arg(long, default_value = "2099-12-31")] as_of: String,
         #[arg(long)] known_as_of: Option<String>,
@@ -237,6 +239,7 @@ enum Cmd {
         query: String,
         #[arg(long)] team: Option<String>,
         #[arg(long)] user: Option<String>,
+        #[arg(long = "scope")] scopes: Vec<String>,
         #[arg(long)] category: Option<String>,
         #[arg(long, default_value = "2099-12-31")] as_of: String,
         #[arg(long)] known_as_of: Option<String>,
@@ -431,6 +434,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
                 team: Some("sales"),
                 user: Some("alice"),
                 category: cat,
+                scopes: &[],
             },
             "2026-06-01",
             None,
@@ -610,6 +614,7 @@ fn run_eval() -> Result<()> {
                 team: c.team,
                 user: c.user,
                 category: c.category,
+                scopes: &[],
             },
             c.as_of,
             c.known_as_of,
@@ -726,6 +731,11 @@ fn run_mcp(
                 let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
                 // Enforce server-bound scopes when --lock-team / --lock-user are configured.
                 if let Some(obj) = args.as_object_mut() {
+                    if (lock_team.is_some() || lock_user.is_some())
+                        && matches!(name, "ntkg_retrieve" | "ntkg_check_answerable")
+                    {
+                        obj.remove("scopes");
+                    }
                     if let Some(ref lt) = lock_team {
                         if matches!(name, "ntkg_retrieve" | "ntkg_check_answerable") {
                             obj.insert("team".into(), json!(lt));
@@ -883,6 +893,7 @@ fn run_golden_eval(db: &std::path::Path, golden_path: &std::path::Path) -> Resul
                 team: c.team.as_deref(),
                 user: c.user.as_deref(),
                 category: c.category.as_deref(),
+                scopes: &[],
             },
             &c.as_of,
             c.known_as_of.as_deref(),
@@ -1177,6 +1188,7 @@ fn run(cli: Cli) -> Result<()> {
             query,
             team,
             user,
+            scopes,
             category,
             as_of,
             known_as_of,
@@ -1193,6 +1205,7 @@ fn run(cli: Cli) -> Result<()> {
                     team: team.as_deref(),
                     user: user.as_deref(),
                     category: category.as_deref(),
+                    scopes: &scopes,
                 },
                 &as_of,
                 known_as_of.as_deref(),
@@ -1215,6 +1228,7 @@ fn run(cli: Cli) -> Result<()> {
             query,
             team,
             user,
+            scopes,
             category,
             as_of,
             known_as_of,
@@ -1225,6 +1239,7 @@ fn run(cli: Cli) -> Result<()> {
                     team: team.as_deref(),
                     user: user.as_deref(),
                     category: category.as_deref(),
+                    scopes: &scopes,
                 },
                 &as_of,
                 known_as_of.as_deref(),

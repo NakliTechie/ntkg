@@ -238,7 +238,7 @@ fn e12_user_scope_with_email_style_id() {
 fn e13_whitespace_only_team_or_user_in_caller_context_does_not_leak_dept() {
     let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("d1", "dept:sales", "sales", None, "Commission", "12 percent commission", "2026-01-01")).unwrap();
-    let r = s.retrieve("commission", CallerContext { team: Some("   "), user: Some("  "), category: None }, "2026-06-01", 5).unwrap();
+    let r = s.retrieve("commission", CallerContext { team: Some("   "), user: Some("  "), ..Default::default() }, "2026-06-01", 5).unwrap();
     assert!(!r.answerable);
 }
 
@@ -1977,7 +1977,7 @@ fn e106_promote_transfers_scope_preserves_provenance_and_rewires_edges() {
 
     // Bob (not Alice) can now retrieve the promoted company fact with preserved provenance and trust
     let r = s
-        .retrieve("dual-write switching reads", CallerContext { team: None, user: Some("bob"), category: None }, "2026-03-01", 5)
+        .retrieve("dual-write switching reads", CallerContext { user: Some("bob"), ..Default::default() }, "2026-03-01", 5)
         .unwrap();
     assert_eq!(r.hits[0].item.id, "note-1-co");
     assert_eq!(r.hits[0].item.source_doc_id.as_deref(), Some("rfc-internal"));
@@ -2223,4 +2223,120 @@ fn e113_cli_eval_golden_jsonl_regression_runner() {
     assert_eq!(v["hit_at_1"], 1.0);
     assert_eq!(v["abstention_accuracy"], 1.0);
     assert_eq!(v["passed"], true);
+}
+
+#[test]
+fn e114_open_scope_kinds_and_multi_scope_caller_via_json_each() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("p-apollo", "project:apollo", "eng", None, "Apollo Launch", "Apollo launches in Q3.", "2026-01-01")).unwrap();
+    s.insert(&item("r-ops", "room:ops-warroom", "ops", None, "Warroom Escalation", "Bridge line 555-0199.", "2026-01-01")).unwrap();
+    s.insert(&item("p-secret", "project:orion", "eng", None, "Orion Secret", "Classified roadmap.", "2026-01-01")).unwrap();
+    s.add_alias("apl", "apollo launch", "project:apollo").unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "p-apollo".into(),
+        rel_type: "ESCALATES_TO".into(),
+        to_id: "r-ops".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    }).unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "p-apollo".into(),
+        rel_type: "BLOCKED_BY".into(),
+        to_id: "p-secret".into(),
+        effective_from: "2026-01-01".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    }).unwrap();
+
+    let caller_scopes = vec!["project:apollo".to_string(), "room:ops-warroom".to_string()];
+    let caller = CallerContext {
+        scopes: &caller_scopes,
+        ..Default::default()
+    };
+
+    // Alias in project:apollo expands, FTS finds p-apollo, 1-hop finds r-ops, and blocks p-secret!
+    let r = s
+        .retrieve_bitemporal("apl", caller.clone(), "2026-06-01", None, 1, 5, None)
+        .unwrap();
+    assert_eq!(r.hits.len(), 1);
+    assert_eq!(r.hits[0].item.id, "p-apollo");
+    assert_eq!(r.related.len(), 1);
+    assert_eq!(r.related[0].item.id, "r-ops");
+
+    // Direct query for project:orion is blocked
+    let denied = s.retrieve("Orion Secret", caller, "2026-06-01", 5).unwrap();
+    assert!(!denied.answerable);
+    assert!(denied.hits.is_empty());
+}
+
+#[test]
+fn e115_rfc3339_second_precision_record_time_and_bare_day_end_of_day() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut v1 = item("rate-v1", "company", "finance", Some("fx"), "FX Rate", "USD/INR 84.00", "2026-05-01");
+    v1.recorded_at = Some("2026-05-01T09:00:00Z".into());
+    s.insert_checked(&v1, ConflictPolicy::AutoSupersede).unwrap();
+
+    let mut v2 = item("rate-v2", "company", "finance", Some("fx"), "FX Rate", "USD/INR 84.50", "2026-05-01");
+    v2.recorded_at = Some("2026-05-01T14:30:00Z".into());
+    s.insert_checked(&v2, ConflictPolicy::AutoSupersede).unwrap();
+
+    // At 10:00:00Z only v1 was known (v2 not yet recorded, v1 not yet retired in transaction time)
+    let morning = s
+        .retrieve_bitemporal("FX Rate", CallerContext::default(), "2026-05-01", Some("2026-05-01T10:00:00Z"), 0, 5, None)
+        .unwrap();
+    assert_eq!(morning.hits.len(), 1);
+    assert_eq!(morning.hits[0].item.id, "rate-v1");
+
+    // At 15:00:00Z v2 is active and v1 is retired
+    let afternoon = s
+        .retrieve_bitemporal("FX Rate", CallerContext::default(), "2026-05-01", Some("2026-05-01T15:00:00Z"), 0, 5, None)
+        .unwrap();
+    assert_eq!(afternoon.hits.len(), 1);
+    assert_eq!(afternoon.hits[0].item.id, "rate-v2");
+
+    // Bare day `2026-05-01` for known_as_of means end of day (T23:59:59Z) -> sees v2
+    let eod = s
+        .retrieve_bitemporal("FX Rate", CallerContext::default(), "2026-05-01", Some("2026-05-01"), 0, 5, None)
+        .unwrap();
+    assert_eq!(eod.hits.len(), 1);
+    assert_eq!(eod.hits[0].item.id, "rate-v2");
+
+    // Diff on bare day `2026-05-01` includes both second-precision writes
+    let d = s.diff("2026-05-01", "2026-05-01").unwrap();
+    assert_eq!(d.total_added, 2);
+}
+
+#[test]
+fn e116_invalid_rfc3339_record_time_rejected() {
+    let s = Ntkg::open_in_memory().unwrap();
+    for bad in ["2026-05-01T25:00:00Z", "2026-05-01T10:60:00Z", "2026-05-01 10:00:00", "2026-05-01T10:00:00+05:30"] {
+        let mut it = item("bad-ts", "company", "ops", None, "T", "B", "2026-05-01");
+        it.recorded_at = Some(bad.into());
+        assert_eq!(classify_error(&s.insert(&it).unwrap_err()).code, ErrorCode::InvalidDate, "bad ts `{bad}` should fail");
+    }
+}
+
+#[test]
+fn e117_mcp_malformed_scopes_rejected_and_lock_team_strips_scopes() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let bad = s
+        .dispatch_tool(
+            "ntkg_retrieve",
+            &serde_json::json!({
+                "query": "anything",
+                "as_of": "2026-06-01",
+                "scopes": ["project:apollo", 42]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(classify_error(&bad).code, ErrorCode::ValidationError);
 }

@@ -330,7 +330,7 @@ proptest! {
         ];
         for (as_of, known) in checkpoints {
             for (team, user) in [(None, None), (Some("eng"), None), (None, Some("alice"))] {
-                let caller = CallerContext { team, user, category: None };
+                let caller = CallerContext { team, user, category: None, scopes: &[] };
                 let res = store
                     .retrieve_bitemporal("quantumtoken", caller, as_of, known, 2, 50, None)
                     .unwrap();
@@ -354,7 +354,7 @@ proptest! {
         let before: BTreeSet<String> = store
             .retrieve_bitemporal(
                 "quantumtoken",
-                CallerContext { team: Some("eng"), user: Some("alice"), category: None },
+                CallerContext { team: Some("eng"), user: Some("alice"), category: None, scopes: &[] },
                 "2026-06-28",
                 None,
                 2,
@@ -374,7 +374,7 @@ proptest! {
         let after: BTreeSet<String> = reopened
             .retrieve_bitemporal(
                 "quantumtoken",
-                CallerContext { team: Some("eng"), user: Some("alice"), category: None },
+                CallerContext { team: Some("eng"), user: Some("alice"), category: None, scopes: &[] },
                 "2026-06-28",
                 None,
                 2,

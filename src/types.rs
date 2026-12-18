@@ -359,6 +359,8 @@ pub struct CallerContext<'a> {
     pub team: Option<&'a str>,
     pub user: Option<&'a str>,
     pub category: Option<&'a str>,
+    /// Additional explicit scopes (e.g. `dept:eng`, `project:apollo`, `room:ops`) checked via `json_each`.
+    pub scopes: &'a [String],
 }
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.

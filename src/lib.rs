@@ -163,25 +163,109 @@ pub fn validate_date(date: &str, field: &str) -> Result<String> {
     .into())
 }
 
+/// Validate a transaction/record timestamp: accepts either a calendar date `YYYY-MM-DD`
+/// or an RFC 3339 UTC timestamp `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn validate_record_time(ts: &str, field: &str) -> Result<String> {
+    let t = ts.trim();
+    if t.len() == 10 {
+        return validate_date(t, field);
+    }
+    let bytes = t.as_bytes();
+    if bytes.len() == 20
+        && (bytes[10] == b'T' || bytes[10] == b't')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && (bytes[19] == b'Z' || bytes[19] == b'z')
+        && bytes[11..13].iter().all(|b| b.is_ascii_digit())
+        && bytes[14..16].iter().all(|b| b.is_ascii_digit())
+        && bytes[17..19].iter().all(|b| b.is_ascii_digit())
+    {
+        let date_part = validate_date(&t[0..10], field)?;
+        let hh: u32 = t[11..13].parse().unwrap_or(99);
+        let mm: u32 = t[14..16].parse().unwrap_or(99);
+        let ss: u32 = t[17..19].parse().unwrap_or(99);
+        if hh <= 23 && mm <= 59 && ss <= 59 {
+            return Ok(format!("{date_part}T{hh:02}:{mm:02}:{ss:02}Z"));
+        }
+    }
+    Err(NtkgError::new(
+        ErrorCode::InvalidDate,
+        format!("{field} must be YYYY-MM-DD or RFC 3339 UTC YYYY-MM-DDTHH:MM:SSZ, got \"{ts}\""),
+        format!("Pass `{field}` as `2026-04-01` or `2026-04-01T10:04:00Z`."),
+    )
+    .into())
+}
+
+/// Expand a `known_as_of` / upper-bound record-time filter so a bare calendar day `YYYY-MM-DD`
+/// includes every second-precision write recorded on that day (`YYYY-MM-DDT23:59:59Z`).
+fn expand_record_upper_bound(ts: &str, field: &str) -> Result<String> {
+    let norm = validate_record_time(ts, field)?;
+    if norm.len() == 10 {
+        Ok(format!("{norm}T23:59:59Z"))
+    } else {
+        Ok(norm)
+    }
+}
+
 pub fn normalize_scope(scope: &str) -> Result<String> {
     let s = scope.trim().to_lowercase();
     if s == "company" {
         return Ok(s);
     }
-    for prefix in ["dept:", "user:"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            let v = rest.trim();
-            if !v.is_empty() && !v.contains('\n') && CONTROL.iter().all(|c| !v.contains(c)) {
-                return Ok(format!("{prefix}{v}"));
-            }
+    if let Some((kind, rest)) = s.split_once(':') {
+        let k = kind.trim();
+        let v = rest.trim();
+        let kind_ok = !k.is_empty()
+            && k.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        let val_ok = !v.is_empty()
+            && !v.contains('\n')
+            && !v.contains('\r')
+            && !v.contains(',')
+            && CONTROL.iter().all(|c| !v.contains(c));
+        if kind_ok && val_ok {
+            return Ok(format!("{k}:{v}"));
         }
     }
     Err(NtkgError::new(
         ErrorCode::InvalidScope,
-        format!("scope must be \"company\", \"dept:<team>\", or \"user:<id>\", got \"{scope}\""),
-        "Use `company`, `dept:<team>`, or `user:<id>` for `scope`.",
+        format!("scope must be \"company\" or \"<kind>:<id>\" (lowercase, no commas), got \"{scope}\""),
+        "Use `company` or `<kind>:<id>` such as `dept:eng`, `user:alice`, `project:apollo`, or `room:ops`.",
     )
     .into())
+}
+
+fn resolve_caller_scopes(caller: &CallerContext<'_>) -> Result<String> {
+    let mut scopes = vec!["company".to_string()];
+    let mut seen: HashSet<String> = HashSet::from(["company".to_string()]);
+    if let Some(t) = caller.team {
+        let trimmed = t.trim().to_lowercase();
+        if !trimmed.is_empty() {
+            let sc = normalize_scope(&format!("dept:{trimmed}"))?;
+            if seen.insert(sc.clone()) {
+                scopes.push(sc);
+            }
+        }
+    }
+    if let Some(u) = caller.user {
+        let trimmed = u.trim().to_lowercase();
+        if !trimmed.is_empty() {
+            let sc = normalize_scope(&format!("user:{trimmed}"))?;
+            if seen.insert(sc.clone()) {
+                scopes.push(sc);
+            }
+        }
+    }
+    for raw in caller.scopes {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let sc = normalize_scope(raw)?;
+        if seen.insert(sc.clone()) {
+            scopes.push(sc);
+        }
+    }
+    Ok(serde_json::to_string(&scopes)?)
 }
 
 fn normalize_opt_key(key: &Option<String>) -> Result<Option<String>> {
@@ -244,7 +328,7 @@ fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
     let source_loc = sanitize_opt(&item.source_loc, "source_loc")?;
     let effective_from = validate_date(&item.effective_from, "effective_from")?;
     let recorded_at = match item.recorded_at.as_deref() {
-        Some(r) => validate_date(r, "recorded_at")?,
+        Some(r) => validate_record_time(r, "recorded_at")?,
         None => effective_from.clone(),
     };
     let retired_at = match item.retired_at.as_deref() {
@@ -252,7 +336,7 @@ fn clean_new_item(item: &NewMemoryItem) -> Result<CleanItem> {
         _ => None,
     };
     let retired_recorded_at = match item.retired_recorded_at.as_deref() {
-        Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_recorded_at")?),
+        Some(r) if !r.trim().is_empty() => Some(validate_record_time(r, "retired_recorded_at")?),
         _ => retired_at.clone(),
     };
     let replaced_by = match item.replaced_by.as_deref() {
@@ -582,7 +666,7 @@ impl Ntkg {
     ) -> Result<SourceDoc> {
         let doc_id = sanitize(doc_id, "doc_id")?;
         let content_clean = sanitize(content, "content")?;
-        let recorded_at = validate_date(recorded_at, "recorded_at")?;
+        let recorded_at = validate_record_time(recorded_at, "recorded_at")?;
         let digest = sha256::sha256_hex(content_clean.as_bytes());
         let byte_len = content_clean.len();
 
@@ -678,7 +762,7 @@ impl Ntkg {
         let c = sanitize(canonical, "canonical")?;
         let sc = normalize_scope(scope)?;
         let rec = match recorded_at {
-            Some(r) if !r.trim().is_empty() => validate_date(r, "recorded_at")?,
+            Some(r) if !r.trim().is_empty() => validate_record_time(r, "recorded_at")?,
             _ => "0001-01-01".to_string(),
         };
         self.conn.execute(
@@ -749,11 +833,11 @@ impl Ntkg {
             _ => None,
         };
         let recorded_at = match edge.recorded_at.as_deref() {
-            Some(r) if !r.trim().is_empty() => validate_date(r, "recorded_at")?,
+            Some(r) if !r.trim().is_empty() => validate_record_time(r, "recorded_at")?,
             _ => effective_from.clone(),
         };
         let retired_recorded_at = match edge.retired_recorded_at.as_deref() {
-            Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_recorded_at")?),
+            Some(r) if !r.trim().is_empty() => Some(validate_record_time(r, "retired_recorded_at")?),
             _ => retired_at.clone(),
         };
         let source_doc_id = sanitize_opt(&edge.source_doc_id, "source_doc_id")?;
@@ -1125,7 +1209,7 @@ impl Ntkg {
         let to_scope = normalize_scope(to_scope)?;
         let promoted_at = validate_date(promoted_at, "promoted_at")?;
         let rec = match recorded_at {
-            Some(r) => validate_date(r, "recorded_at")?,
+            Some(r) => validate_record_time(r, "recorded_at")?,
             None => promoted_at.clone(),
         };
 
@@ -1295,7 +1379,7 @@ impl Ntkg {
         let id = sanitize(id, "id")?;
         let retired_at = validate_date(retired_at, "retired_at")?;
         let retired_recorded_at = match recorded_at {
-            Some(r) => validate_date(r, "recorded_at")?,
+            Some(r) => validate_record_time(r, "recorded_at")?,
             None => retired_at.clone(),
         };
 
@@ -1362,7 +1446,7 @@ impl Ntkg {
         }
         let merged_at = validate_date(merged_at, "merged_at")?;
         let rec = match recorded_at {
-            Some(r) => validate_date(r, "recorded_at")?,
+            Some(r) => validate_record_time(r, "recorded_at")?,
             None => merged_at.clone(),
         };
 
@@ -1801,20 +1885,21 @@ impl Ntkg {
     }
 
     pub fn diff_bounded(&self, since: &str, until: &str, limit: usize) -> Result<DiffReport> {
-        let since = validate_date(since, "since")?;
-        let until = validate_date(until, "until")?;
+        let since = validate_record_time(since, "since")?;
+        let until_raw = validate_record_time(until, "until")?;
+        let until_bound = expand_record_upper_bound(&until_raw, "until")?;
         let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
 
         let total_added: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM memory_items WHERE recorded_at >= ?1 AND recorded_at <= ?2",
-            params![since, until],
+            params![since, until_bound],
             |r| r.get(0),
         )?;
         let total_retired: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM memory_items
               WHERE retired_recorded_at IS NOT NULL
                 AND retired_recorded_at >= ?1 AND retired_recorded_at <= ?2",
-            params![since, until],
+            params![since, until_bound],
             |r| r.get(0),
         )?;
 
@@ -1826,7 +1911,7 @@ impl Ntkg {
         );
         let mut added = Vec::new();
         let mut stmt = self.conn.prepare(&added_sql)?;
-        for row in stmt.query_map(params![since, until, cap as i64], row_to_item)? {
+        for row in stmt.query_map(params![since, until_bound, cap as i64], row_to_item)? {
             added.push(row?);
         }
 
@@ -1839,7 +1924,7 @@ impl Ntkg {
         );
         let mut retired = Vec::new();
         let mut stmt2 = self.conn.prepare(&retired_sql)?;
-        for row in stmt2.query_map(params![since, until, cap as i64], row_to_item)? {
+        for row in stmt2.query_map(params![since, until_bound, cap as i64], row_to_item)? {
             retired.push(row?);
         }
 
@@ -1848,7 +1933,7 @@ impl Ntkg {
 
         Ok(DiffReport {
             since,
-            until,
+            until: until_raw,
             added,
             retired,
             total_added: total_added as usize,
@@ -2192,17 +2277,10 @@ impl Ntkg {
     ) -> Result<RetrievalResult> {
         let as_of = validate_date(as_of, "as_of")?;
         let known = match known_as_of {
-            Some(k) => validate_date(k, "known_as_of")?,
-            None => "9999-12-31".to_string(),
+            Some(k) => expand_record_upper_bound(k, "known_as_of")?,
+            None => "9999-12-31T23:59:59Z".to_string(),
         };
-        let dept_scope = caller
-            .team
-            .map(|t| format!("dept:{}", t.trim().to_lowercase()))
-            .unwrap_or_default();
-        let user_scope = caller
-            .user
-            .map(|u| format!("user:{}", u.trim().to_lowercase()))
-            .unwrap_or_default();
+        let scopes_json = resolve_caller_scopes(&caller)?;
         let cat_filter: Option<String> = match caller.category {
             Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
             None => None,
@@ -2213,15 +2291,15 @@ impl Ntkg {
         let mut aliases: HashMap<String, String> = HashMap::new();
         let mut astmt = self.conn.prepare_cached(
             "SELECT alias_lower, canonical FROM memory_aliases
-              WHERE (scope = 'company' OR scope = ?1 OR scope = ?2)
-                AND recorded_at <= ?3
+              WHERE scope IN (SELECT value FROM json_each(?1))
+                AND recorded_at <= ?2
                 AND (
                     retired_at IS NULL
-                    OR retired_at > ?4
-                    OR (retired_recorded_at IS NOT NULL AND retired_recorded_at > ?3)
+                    OR retired_at > ?3
+                    OR (retired_recorded_at IS NOT NULL AND retired_recorded_at > ?2)
                 )",
         )?;
-        for row in astmt.query_map(params![dept_scope, user_scope, known, as_of], |r| {
+        for row in astmt.query_map(params![scopes_json, known, as_of], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })? {
             let (k, v) = row?;
@@ -2299,29 +2377,28 @@ impl Ntkg {
                          FROM memory_fts
                         WHERE memory_fts MATCH ?1
                         ORDER BY rank
-                        LIMIT ?7
+                        LIMIT ?6
                    ) f
                    CROSS JOIN memory_items m ON m.rowid = f.rowid
                   WHERE m.status = 'active'
-                    AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
-                    AND (?8 IS NULL OR m.category = ?8)
-                    AND m.recorded_at <= ?5
-                    AND m.effective_from <= ?4
+                    AND m.scope IN (SELECT value FROM json_each(?2))
+                    AND (?7 IS NULL OR m.category = ?7)
+                    AND m.recorded_at <= ?4
+                    AND m.effective_from <= ?3
                     AND (
                         m.retired_at IS NULL
-                        OR m.retired_at > ?4
-                        OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                        OR m.retired_at > ?3
+                        OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
                     )
                   ORDER BY f.score ASC
-                  LIMIT ?6",
+                  LIMIT ?5",
             )?;
 
             let mut local_hits = Vec::new();
             for row in fast_stmt.query_map(
                 params![
                     match_expr,
-                    dept_scope,
-                    user_scope,
+                    scopes_json,
                     as_of,
                     known,
                     (need + out_ids.len()) as i64,
@@ -2353,23 +2430,22 @@ impl Ntkg {
                        CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
                       WHERE memory_fts MATCH ?1
                         AND m.status = 'active'
-                        AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
-                        AND (?7 IS NULL OR m.category = ?7)
-                        AND m.recorded_at <= ?5
-                        AND m.effective_from <= ?4
+                        AND m.scope IN (SELECT value FROM json_each(?2))
+                        AND (?6 IS NULL OR m.category = ?6)
+                        AND m.recorded_at <= ?4
+                        AND m.effective_from <= ?3
                         AND (
                             m.retired_at IS NULL
-                            OR m.retired_at > ?4
-                            OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                            OR m.retired_at > ?3
+                            OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
                         )
                       ORDER BY memory_fts.rank
-                      LIMIT ?6",
+                      LIMIT ?5",
                 )?;
                 for row in full_stmt.query_map(
                     params![
                         match_expr,
-                        dept_scope,
-                        user_scope,
+                        scopes_json,
                         as_of,
                         known,
                         (need + out_ids.len()) as i64,
@@ -2460,14 +2536,14 @@ impl Ntkg {
                CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
               WHERE memory_fts MATCH ?1
                 AND m.status = 'active'
-                AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
-                AND (?6 IS NULL OR m.category = ?6)
-                AND m.recorded_at <= ?5
-                AND m.effective_from <= ?4
+                AND m.scope IN (SELECT value FROM json_each(?2))
+                AND (?5 IS NULL OR m.category = ?5)
+                AND m.recorded_at <= ?4
+                AND m.effective_from <= ?3
                 AND (
                     m.retired_at IS NULL
-                    OR m.retired_at > ?4
-                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                    OR m.retired_at > ?3
+                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
                 )
               LIMIT 1",
         )?;
@@ -2478,7 +2554,7 @@ impl Ntkg {
             let q1 = format!("\"{}\"", t.replace('"', ""));
             let exists = term_stmt
                 .query_row(
-                    params![q1, dept_scope, user_scope, as_of, known, cat_filter],
+                    params![q1, scopes_json, as_of, known, cat_filter],
                     |_| Ok(1i64),
                 )
                 .is_ok();
@@ -2507,7 +2583,7 @@ impl Ntkg {
                       FROM walk w
                       JOIN memory_edges e ON e.from_id = w.node_id
                       JOIN memory_items m ON m.id = e.to_id
-                     WHERE w.depth < ?6
+                     WHERE w.depth < ?5
                        AND instr(w.visited, ',' || e.to_id || ',') = 0
                        AND e.recorded_at <= ?3
                        AND e.effective_from <= ?2
@@ -2517,7 +2593,7 @@ impl Ntkg {
                            OR (e.retired_recorded_at IS NOT NULL AND e.retired_recorded_at > ?3)
                        )
                        AND m.status = 'active'
-                       AND (m.scope = 'company' OR m.scope = ?4 OR m.scope = ?5)
+                       AND m.scope IN (SELECT value FROM json_each(?4))
                        AND m.recorded_at <= ?3
                        AND m.effective_from <= ?2
                        AND (
@@ -2538,7 +2614,7 @@ impl Ntkg {
             )?;
             for h in &hits {
                 for row in rstmt.query_map(
-                    params![h.item.id, as_of, known, dept_scope, user_scope, hops as i64],
+                    params![h.item.id, as_of, known, scopes_json, hops as i64],
                     |r| {
                         let depth: i64 = r.get(0)?;
                         let rel_path: String = r.get(1)?;
@@ -2686,17 +2762,10 @@ impl Ntkg {
 
         let as_of_v = validate_date(as_of, "as_of")?;
         let known = match known_as_of {
-            Some(k) => validate_date(k, "known_as_of")?,
-            None => "9999-12-31".to_string(),
+            Some(k) => expand_record_upper_bound(k, "known_as_of")?,
+            None => "9999-12-31T23:59:59Z".to_string(),
         };
-        let dept_scope = caller
-            .team
-            .map(|t| format!("dept:{}", t.trim().to_lowercase()))
-            .unwrap_or_default();
-        let user_scope = caller
-            .user
-            .map(|u| format!("user:{}", u.trim().to_lowercase()))
-            .unwrap_or_default();
+        let scopes_json = resolve_caller_scopes(&caller)?;
         let cat_filter: Option<String> = match caller.category {
             Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
             None => None,
@@ -2736,20 +2805,20 @@ impl Ntkg {
                JOIN memory_items m ON m.id = e.item_id
               WHERE e.dim = ?1
                 AND m.status = 'active'
-                AND (m.scope = 'company' OR m.scope = ?2 OR m.scope = ?3)
-                AND (?7 IS NULL OR m.category = ?7)
-                AND m.recorded_at <= ?5
-                AND m.effective_from <= ?4
+                AND m.scope IN (SELECT value FROM json_each(?2))
+                AND (?5 IS NULL OR m.category = ?5)
+                AND m.recorded_at <= ?4
+                AND m.effective_from <= ?3
                 AND (
                     m.retired_at IS NULL
-                    OR m.retired_at > ?4
-                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5)
+                    OR m.retired_at > ?3
+                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
                 )",
         )?;
 
         let mut vec_scored: Vec<(f64, MemoryItem)> = Vec::new();
         for row in vec_stmt.query_map(
-            params![dim, dept_scope, user_scope, as_of_v, known, 0i64, cat_filter],
+            params![dim, scopes_json, as_of_v, known, cat_filter],
             |r| {
                 let item = row_to_item(r)?;
                 let scale: f64 = r.get(17)?;
@@ -3057,9 +3126,15 @@ impl Ntkg {
                     .get("boost_salience")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let scopes_vec = parse_scopes_arg(args)?;
                 let res = self.retrieve_with_options(
                     query,
-                    CallerContext { team, user, category },
+                    CallerContext {
+                        team,
+                        user,
+                        category,
+                        scopes: &scopes_vec,
+                    },
                     as_of,
                     known_as_of,
                     max_hops,
@@ -3080,9 +3155,15 @@ impl Ntkg {
                 let team = args.get("team").and_then(Value::as_str);
                 let user = args.get("user").and_then(Value::as_str);
                 let category = args.get("category").and_then(Value::as_str);
+                let scopes_vec = parse_scopes_arg(args)?;
                 let rep = self.check_answerable(
                     query,
-                    CallerContext { team, user, category },
+                    CallerContext {
+                        team,
+                        user,
+                        category,
+                        scopes: &scopes_vec,
+                    },
                     as_of,
                     known_as_of,
                 )?;
@@ -3104,6 +3185,36 @@ impl Ntkg {
             .into()),
         }
     }
+}
+
+fn parse_scopes_arg(args: &Value) -> Result<Vec<String>> {
+    let Some(val) = args.get("scopes") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = val.as_array() else {
+        return Err(NtkgError::new(
+            ErrorCode::ValidationError,
+            "`scopes` must be an array of scope strings",
+            "Pass `scopes` as a JSON array of strings like [\"project:apollo\"].",
+        )
+        .into());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(s) = entry.as_str() else {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "every entry in `scopes` must be a string",
+                "Pass only string scope values inside `scopes`.",
+            )
+            .into());
+        };
+        out.push(s.to_string());
+    }
+    Ok(out)
 }
 
 fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str> {

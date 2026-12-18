@@ -255,9 +255,10 @@ pub fn manifest() -> Value {
                         "query": { "type": "string" },
                         "team": { "type": "string" },
                         "user": { "type": "string" },
+                        "scopes": { "type": "array", "items": { "type": "string" }, "description": "Additional caller scopes (any <kind>:<id>, e.g. project:apollo, room:ops)" },
                         "category": { "type": "string" },
                         "as_of": { "type": "string", "description": "Valid time YYYY-MM-DD" },
-                        "known_as_of": { "type": "string", "description": "Transaction time YYYY-MM-DD" },
+                        "known_as_of": { "type": "string", "description": "Transaction time YYYY-MM-DD or RFC 3339 UTC YYYY-MM-DDTHH:MM:SSZ" },
                         "max_hops": { "type": "integer", "minimum": 0, "maximum": 3 },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                         "detail": { "type": "string", "enum": ["summary", "full"], "description": "Tiered context level: summary omits body and source_quote to save prompt tokens (default: full)" },
@@ -277,9 +278,10 @@ pub fn manifest() -> Value {
                         "query": { "type": "string" },
                         "team": { "type": "string" },
                         "user": { "type": "string" },
+                        "scopes": { "type": "array", "items": { "type": "string" } },
                         "category": { "type": "string" },
                         "as_of": { "type": "string", "description": "YYYY-MM-DD" },
-                        "known_as_of": { "type": "string", "description": "YYYY-MM-DD" }
+                        "known_as_of": { "type": "string", "description": "YYYY-MM-DD or RFC 3339 UTC" }
                     }
                 }
             },

@@ -239,8 +239,8 @@ fn t09_company_visible_to_everyone_including_anonymous() {
 
     for caller in [
         CallerContext::default(),
-        CallerContext { team: Some("sales"), user: None, category: None },
-        CallerContext { team: Some("eng"), user: Some("bob"), category: None },
+        CallerContext { team: Some("sales"), user: None, category: None, scopes: &[] },
+        CallerContext { team: Some("eng"), user: Some("bob"), category: None, scopes: &[] },
     ] {
         let r = s.retrieve("Koramangala address", caller, "2026-06-01", 5).unwrap();
         assert!(r.answerable);
@@ -253,10 +253,10 @@ fn t10_dept_isolation_cross_team_denied() {
     let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("fin1", "dept:finance", "finance", None, "Treasury sweep", "Overnight sweep account rules", "2026-01-01")).unwrap();
 
-    let fin = s.retrieve("treasury overnight sweep", CallerContext { team: Some("finance"), user: None, category: None }, "2026-06-01", 5).unwrap();
+    let fin = s.retrieve("treasury overnight sweep", CallerContext { team: Some("finance"), user: None, category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(fin.answerable);
 
-    let eng = s.retrieve("treasury overnight sweep", CallerContext { team: Some("eng"), user: None, category: None }, "2026-06-01", 5).unwrap();
+    let eng = s.retrieve("treasury overnight sweep", CallerContext { team: Some("eng"), user: None, category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(!eng.answerable);
 
     let anon = s.retrieve("treasury overnight sweep", CallerContext::default(), "2026-06-01", 5).unwrap();
@@ -268,10 +268,10 @@ fn t11_user_isolation_cross_user_denied() {
     let s = Ntkg::open_in_memory().unwrap();
     s.insert(&item("u1", "user:priya", "notes", None, "Priya keyboard", "Uses split ergonomic Corne keyboard", "2026-01-01")).unwrap();
 
-    let priya = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("priya"), category: None }, "2026-06-01", 5).unwrap();
+    let priya = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("priya"), category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(priya.answerable);
 
-    let dev = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("dev"), category: None }, "2026-06-01", 5).unwrap();
+    let dev = s.retrieve("ergonomic Corne keyboard", CallerContext { team: Some("eng"), user: Some("dev"), category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(!dev.answerable);
 }
 
@@ -284,7 +284,7 @@ fn t12_combined_team_and_user_sees_company_dept_and_self_only() {
     s.insert(&item("k4", "user:alice", "ops", None, "Zirconium", "Alice zirconium scratchpad", "2026-01-01")).unwrap();
     s.insert(&item("k5", "user:bob", "ops", None, "Zirconium", "Bob zirconium scratchpad", "2026-01-01")).unwrap();
 
-    let res = s.retrieve("zirconium", CallerContext { team: Some("sales"), user: Some("alice"), category: None }, "2026-06-01", 10).unwrap();
+    let res = s.retrieve("zirconium", CallerContext { team: Some("sales"), user: Some("alice"), category: None, scopes: &[] }, "2026-06-01", 10).unwrap();
     let mut ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
     ids.sort();
     assert_eq!(ids, vec!["k1", "k2", "k4"]);
@@ -297,7 +297,7 @@ fn t13_scope_case_and_whitespace_normalization() {
     let d = s.get("n1").unwrap();
     assert_eq!(d.item.scope, "dept:sales");
 
-    let r = s.retrieve("quarterly quota", CallerContext { team: Some(" SALES "), user: None, category: None }, "2026-06-01", 5).unwrap();
+    let r = s.retrieve("quarterly quota", CallerContext { team: Some(" SALES "), user: None, category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(r.answerable);
 }
 
@@ -307,11 +307,11 @@ fn t14_alias_scope_isolation_sales_alias_does_not_leak_to_it() {
     s.add_alias("eagle", "enterprise renewal", "dept:sales").unwrap();
     s.insert(&item("r1", "company", "sales", None, "Enterprise renewal", "Requires 60 day notice", "2026-01-01")).unwrap();
 
-    let sales = s.retrieve("eagle notice", CallerContext { team: Some("sales"), user: None, category: None }, "2026-06-01", 5).unwrap();
+    let sales = s.retrieve("eagle notice", CallerContext { team: Some("sales"), user: None, category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(sales.answerable);
     assert_eq!(sales.expanded_aliases, vec![("eagle".into(), "enterprise renewal".into())]);
 
-    let it = s.retrieve("eagle notice", CallerContext { team: Some("it"), user: None, category: None }, "2026-06-01", 5).unwrap();
+    let it = s.retrieve("eagle notice", CallerContext { team: Some("it"), user: None, category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(it.expanded_aliases.is_empty());
 }
 
@@ -345,7 +345,7 @@ fn t15_two_phase_topk_fallback_when_top_candidates_belong_to_other_tenant() {
     }
     s.insert_batch(&batch).unwrap();
 
-    let res = s.retrieve("quantum router", CallerContext { team: Some("sales"), user: None, category: None }, "2026-06-01", 5).unwrap();
+    let res = s.retrieve("quantum router", CallerContext { team: Some("sales"), user: None, category: None, scopes: &[] }, "2026-06-01", 5).unwrap();
     assert!(res.answerable);
     assert_eq!(res.hits.len(), 3);
     assert!(res.hits.iter().all(|h| h.item.scope == "dept:sales"));
@@ -460,10 +460,10 @@ fn t22_edge_traversal_blocks_unauthorized_intermediate_node() {
     s.add_edge(&edge("a", "LINK", "b", "2026-01-01", None)).unwrap();
     s.add_edge(&edge("b", "LINK", "c", "2026-01-01", None)).unwrap();
 
-    let sales = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("sales"), user: None, category: None }, "2026-06-01", None, 3, 5, None).unwrap();
+    let sales = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("sales"), user: None, category: None, scopes: &[] }, "2026-06-01", None, 3, 5, None).unwrap();
     assert!(sales.related.is_empty(), "sales must not traverse through dept:it node");
 
-    let it = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("it"), user: None, category: None }, "2026-06-01", None, 3, 5, None).unwrap();
+    let it = s.retrieve_bitemporal("cobalt", CallerContext { team: Some("it"), user: None, category: None, scopes: &[] }, "2026-06-01", None, 3, 5, None).unwrap();
     assert_eq!(it.related.len(), 2);
 }
 
@@ -607,7 +607,7 @@ fn t30_rejects_malformed_dates_month_day_and_format() {
 #[test]
 fn t31_rejects_invalid_scopes() {
     let s = Ntkg::open_in_memory().unwrap();
-    for bad in ["", "global", "team:sales", "dept:", "user:", "dept:sales\nadmin"] {
+    for bad in ["", "global", ":sales", "dept:", "user:", "dept:a,b", "dept:sales\nadmin", "bad kind:1"] {
         let it = item("s", bad, "hr", None, "T", "B", "2026-01-01");
         assert_eq!(classify_error(&s.insert(&it).unwrap_err()).code, ErrorCode::InvalidScope, "scope `{bad}` should fail");
     }
