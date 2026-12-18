@@ -393,6 +393,9 @@ pub struct ItemEdits {
     pub subject_key: Option<Option<String>>,
     #[serde(default)]
     pub effective_from: Option<String>,
+    /// Optional explicit transaction timestamp (`YYYY-MM-DD` or RFC 3339 UTC) for the approved edit.
+    #[serde(default)]
+    pub recorded_at: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -470,6 +473,10 @@ pub struct PurgeReport {
     pub aliases_deleted: usize,
     pub embeddings_deleted: usize,
     pub sources_deleted: usize,
+    /// `true` if `PRAGMA wal_checkpoint(TRUNCATE)` succeeded immediately; `false` if a concurrent
+    /// reader blocked WAL truncation (the deletion itself is already committed).
+    #[serde(default)]
+    pub wal_truncated: bool,
 }
 
 /// Audit report returned by `Ntkg::revert_to`.

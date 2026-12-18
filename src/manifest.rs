@@ -38,7 +38,7 @@ pub fn manifest() -> Value {
                     "required": ["id", "scope", "category", "title", "body", "effective_from", "updated_by"],
                     "properties": {
                         "id": { "type": "string" },
-                        "scope": { "type": "string", "description": "company | dept:<team> | user:<id>" },
+                        "scope": { "type": "string", "description": "company or any lowercase <kind>:<id> (e.g. dept:eng, user:alice, project:apollo)" },
                         "category": { "type": "string" },
                         "subject_key": { "type": "string" },
                         "title": { "type": "string" },
@@ -47,7 +47,7 @@ pub fn manifest() -> Value {
                         "source_quote": { "type": "string", "description": "Verbatim source quote backing this fact" },
                         "source_loc": { "type": "string", "description": "Source location (e.g. page:4, row:12)" },
                         "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
-                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD or RFC 3339 UTC YYYY-MM-DDTHH:MM:SSZ" },
                         "updated_by": { "type": "string" },
                         "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] },
                         "expected_active_id": { "type": "string", "description": "Optimistic concurrency guard: require this exact active ID for (scope, category, subject_key) before writing" },
@@ -79,7 +79,8 @@ pub fn manifest() -> Value {
                     "properties": {
                         "id": { "type": "string" },
                         "retired_at": { "type": "string", "description": "Valid time YYYY-MM-DD" },
-                        "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD" }
+                        "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD or RFC 3339 UTC" },
+                        "retired_by": { "type": "string", "description": "Optional actor who retired this fact" }
                     }
                 }
             },
@@ -108,7 +109,8 @@ pub fn manifest() -> Value {
                     "properties": {
                         "id": { "type": "string" },
                         "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] },
-                        "expected_active_id": { "type": "string" }
+                        "expected_active_id": { "type": "string" },
+                        "decided_by": { "type": "string", "description": "Optional reviewer who approved this fact" }
                     }
                 }
             },
@@ -120,7 +122,8 @@ pub fn manifest() -> Value {
                     "type": "object",
                     "required": ["id"],
                     "properties": {
-                        "id": { "type": "string" }
+                        "id": { "type": "string" },
+                        "decided_by": { "type": "string", "description": "Optional reviewer who rejected this fact" }
                     }
                 }
             },
@@ -133,7 +136,7 @@ pub fn manifest() -> Value {
                     "required": ["id", "to_scope", "promoted_at"],
                     "properties": {
                         "id": { "type": "string" },
-                        "to_scope": { "type": "string", "description": "Target scope: company | dept:<team> | user:<id>" },
+                        "to_scope": { "type": "string", "description": "Target scope: company or any lowercase <kind>:<id>" },
                         "promoted_at": { "type": "string", "description": "Valid time YYYY-MM-DD" },
                         "recorded_at": { "type": "string", "description": "Transaction time YYYY-MM-DD" },
                         "new_id": { "type": "string", "description": "Optional explicit ID for promoted fact" }
@@ -203,7 +206,7 @@ pub fn manifest() -> Value {
                     "properties": {
                         "doc_id": { "type": "string" },
                         "content": { "type": "string" },
-                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD or RFC 3339 UTC YYYY-MM-DDTHH:MM:SSZ" },
                         "replace": { "type": "boolean", "description": "Allow replacing an existing registered source with different content" }
                     }
                 }
@@ -236,7 +239,7 @@ pub fn manifest() -> Value {
                         "to_id": { "type": "string" },
                         "effective_from": { "type": "string", "description": "YYYY-MM-DD" },
                         "retired_at": { "type": "string", "description": "YYYY-MM-DD" },
-                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
+                        "recorded_at": { "type": "string", "description": "YYYY-MM-DD or RFC 3339 UTC YYYY-MM-DDTHH:MM:SSZ" },
                         "retired_recorded_at": { "type": "string", "description": "YYYY-MM-DD" },
                         "source_doc_id": { "type": "string" },
                         "source_quote": { "type": "string" },

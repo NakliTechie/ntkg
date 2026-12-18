@@ -2809,6 +2809,7 @@ fn e126_purge_scope_hard_deletes_scope_preserves_shared_sources_and_fts_integrit
         assert_eq!(rep.aliases_deleted, 1);
         assert_eq!(rep.embeddings_deleted, 1);
         assert_eq!(rep.sources_deleted, 1); // src-secret deleted; src-shared preserved!
+        assert!(rep.wal_truncated);
 
         // VACUUM and retrieval still work cleanly on remaining facts.
         s.vacuum().unwrap();
@@ -2999,4 +3000,211 @@ fn e128_revert_to_repeated_call_is_clean_and_collision_free() {
         .revert_to("2026-01-10", "admin", "2026-02-05", Some("2026-02-05T08:00:00Z"))
         .unwrap();
     assert_eq!(r2.reactivated_ids, vec!["f1-revert-2"]);
+}
+
+#[test]
+fn e129_snapshot_rejects_memory_uri_and_jsonl_roundtrips_replaced_source() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let err = s
+        .snapshot_to(std::path::Path::new(":memory:"))
+        .unwrap_err();
+    assert_eq!(ntkg::classify_error(&err).code, ErrorCode::ValidationError);
+    let err2 = s
+        .snapshot_to(std::path::Path::new("file:memdb1?mode=memory"))
+        .unwrap_err();
+    assert_eq!(ntkg::classify_error(&err2).code, ErrorCode::ValidationError);
+
+    // Source replaced after an earlier item was retired: JSONL export -> import must succeed.
+    s.add_source("handbook", "Old clause: 18 days PTO.", "2025-01-01")
+        .unwrap();
+    let mut old = item(
+        "h1",
+        "company",
+        "hr",
+        Some("pto"),
+        "PTO v1",
+        "18 days PTO.",
+        "2025-01-01",
+    );
+    old.source_doc_id = Some("handbook".into());
+    old.source_quote = Some("18 days PTO".into());
+    s.insert(&old).unwrap();
+    s.retire_by("h1", "2026-01-01", Some("2026-01-01T00:00:00Z"), Some("hr"))
+        .unwrap();
+    s.add_source_with_replace("handbook", "New clause: 22 days PTO.", "2026-01-01", true)
+        .unwrap();
+    let mut cur = item(
+        "h2",
+        "company",
+        "hr",
+        Some("pto"),
+        "PTO v2",
+        "22 days PTO.",
+        "2026-01-01",
+    );
+    cur.source_doc_id = Some("handbook".into());
+    cur.source_quote = Some("22 days PTO".into());
+    s.insert(&cur).unwrap();
+
+    let mut buf = Vec::new();
+    s.export_jsonl(&mut buf).unwrap();
+    let mut dst = Ntkg::open_in_memory().unwrap();
+    let rep = dst
+        .import_jsonl(std::io::Cursor::new(&buf), ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.items_imported, 2);
+}
+
+#[test]
+fn e130_revert_rejects_backdated_tx_reverts_edges_aliases_and_preserves_3gen_lineage() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut a = item("a", "company", "ops", Some("k"), "A", "Gen A", "2026-01-01");
+    a.recorded_at = Some("2026-01-05T08:00:00Z".into());
+    s.insert(&a).unwrap();
+
+    let mut b = item("b", "company", "ops", Some("k"), "B", "Gen B", "2026-01-10");
+    b.recorded_at = Some("2026-01-10T08:00:00Z".into());
+    s.supersede("a", &b).unwrap();
+
+    let mut c = item("c", "company", "ops", Some("k"), "C", "Gen C", "2026-01-20");
+    c.recorded_at = Some("2026-01-20T08:00:00Z".into());
+    s.supersede("b", &c).unwrap();
+
+    // Post-checkpoint alias added on 2026-01-20.
+    s.add_alias_bitemporal("post_alias", "Gen A", "company", Some("2026-01-20T09:00:00Z"))
+        .unwrap();
+
+    // Backdating revert before latest transaction (2026-01-20T09:00:00Z) must fail closed.
+    let err = s
+        .revert_to("2026-01-06", "admin", "2026-01-15", Some("2026-01-15T00:00:00Z"))
+        .unwrap_err();
+    assert_eq!(ntkg::classify_error(&err).code, ErrorCode::ValidationError);
+
+    // Reverting at 2026-02-01 succeeds, links C -> a-revert-1 (3-gen lineage), and retires post_alias.
+    let rep = s
+        .revert_to("2026-01-06", "admin", "2026-02-01", Some("2026-02-01T00:00:00Z"))
+        .unwrap();
+    assert_eq!(rep.reactivated_ids, vec!["a-revert-1"]);
+    let lin = s.lineage("a-revert-1", 20).unwrap();
+    let ids: Vec<&str> = lin.versions.iter().map(|v| v.id.as_str()).collect();
+    assert!(ids.contains(&"a"));
+    assert!(ids.contains(&"b"));
+    assert!(ids.contains(&"c"));
+    assert!(ids.contains(&"a-revert-1"));
+
+    // Post-checkpoint alias no longer expands after revert.
+    let res = s
+        .retrieve("post_alias", CallerContext::default(), "2026-03-01", 5)
+        .unwrap();
+    assert!(res.expanded_aliases.is_empty());
+}
+
+#[test]
+fn e131_mcp_lock_team_isolates_get_list_history_and_strips_caller_user() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ntkg_mcplock_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("lock.sqlite");
+    {
+        let s = Ntkg::open(&db).unwrap();
+        s.insert(&item(
+            "eng-1",
+            "dept:eng",
+            "ops",
+            Some("eng_key"),
+            "Eng Fact",
+            "Eng secret deploy key.",
+            "2026-01-01",
+        ))
+        .unwrap();
+        s.insert(&item(
+            "hr-1",
+            "dept:hr",
+            "hr",
+            Some("hr_key"),
+            "HR Fact",
+            "HR payroll salary band.",
+            "2026-01-01",
+        ))
+        .unwrap();
+        s.insert(&item(
+            "u-alice",
+            "user:alice",
+            "notes",
+            Some("alice_key"),
+            "Alice Private",
+            "Alice personal private note.",
+            "2026-01-01",
+        ))
+        .unwrap();
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ntkg"))
+        .args(["--db", db.to_str().unwrap(), "mcp", "--lock-team", "eng"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        // 1) retrieve attempting to spoof user="alice" must NOT see user:alice.
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"ntkg_retrieve","arguments":{{"query":"Alice personal private","as_of":"2026-06-01","user":"alice"}}}}}}"#
+        )
+        .unwrap();
+        // 2) get on hr-1 must fail closed (NotFound).
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"ntkg_get","arguments":{{"id":"hr-1"}}}}}}"#
+        )
+        .unwrap();
+        // 3) list with no scope must only return company + dept:eng (never dept:hr or user:alice).
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"ntkg_list","arguments":{{}}}}}}"#
+        )
+        .unwrap();
+        // 4) history on hr-1 must filter out out-of-scope versions.
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"ntkg_history","arguments":{{"key":"hr_key"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+
+    // 1) retrieve saw 0 hits for spoofed user:alice
+    let r1: serde_json::Value =
+        serde_json::from_str(lines[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r1["hits"].as_array().unwrap().len(), 0);
+    // 2) get on hr-1 returned isError: true
+    assert_eq!(lines[1]["result"]["isError"], true);
+    // 3) list returned only eng-1
+    let r3: serde_json::Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r3["total"], 1);
+    assert_eq!(r3["items"][0]["id"], "eng-1");
+    // 4) history on hr_key returned 0 versions
+    let r4: serde_json::Value =
+        serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(r4["total"], 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

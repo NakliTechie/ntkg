@@ -733,24 +733,170 @@ fn run_mcp(
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
                 // Enforce server-bound scopes when --lock-team / --lock-user are configured.
-                if let Some(obj) = args.as_object_mut() {
-                    if (lock_team.is_some() || lock_user.is_some())
-                        && matches!(name, "ntkg_retrieve" | "ntkg_check_answerable")
-                    {
-                        obj.remove("scopes");
-                    }
-                    if let Some(ref lt) = lock_team {
-                        if matches!(name, "ntkg_retrieve" | "ntkg_check_answerable") {
-                            obj.insert("team".into(), json!(lt));
+                let locked_scopes: Option<Vec<String>> =
+                    if lock_team.is_some() || lock_user.is_some() {
+                        let mut allowed = vec!["company".to_string()];
+                        if let Some(ref lt) = lock_team {
+                            allowed.push(format!("dept:{}", lt.trim().to_lowercase()));
                         }
-                    }
-                    if let Some(ref lu) = lock_user {
+                        if let Some(ref lu) = lock_user {
+                            allowed.push(format!("user:{}", lu.trim().to_lowercase()));
+                        }
+                        Some(allowed)
+                    } else {
+                        None
+                    };
+
+                if let Some(ref allowed) = locked_scopes {
+                    if let Some(obj) = args.as_object_mut() {
                         if matches!(name, "ntkg_retrieve" | "ntkg_check_answerable") {
-                            obj.insert("user".into(), json!(lu));
+                            obj.remove("scopes");
+                            match lock_team {
+                                Some(ref lt) => {
+                                    obj.insert("team".into(), json!(lt));
+                                }
+                                None => {
+                                    obj.remove("team");
+                                }
+                            }
+                            match lock_user {
+                                Some(ref lu) => {
+                                    obj.insert("user".into(), json!(lu));
+                                }
+                                None => {
+                                    obj.remove("user");
+                                }
+                            }
+                        }
+                        // Reject explicit out-of-scope filters on read tools under a lock.
+                        if matches!(name, "ntkg_list" | "ntkg_history" | "ntkg_conflicts") {
+                            if let Some(req_scope) = obj.get("scope").and_then(Value::as_str) {
+                                let norm = ntkg::normalize_scope(req_scope)
+                                    .unwrap_or_else(|_| req_scope.to_string());
+                                if !allowed.contains(&norm) {
+                                    let se = ntkg::NtkgError::new(
+                                        ntkg::ErrorCode::InvalidScope,
+                                        format!("scope \"{norm}\" is outside this MCP server's locked scopes"),
+                                        "Query only within the server-locked scopes.",
+                                    );
+                                    let resp = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "result": {
+                                            "isError": true,
+                                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&se.to_json())? }]
+                                        }
+                                    });
+                                    writeln!(stdout, "{resp}")?;
+                                    stdout.flush()?;
+                                    continue;
+                                }
+                            }
                         }
                     }
                 }
-                match store.dispatch_tool(name, &args) {
+
+                let dispatch_res = if let Some(ref allowed) = locked_scopes {
+                    match name {
+                        "ntkg_list" => {
+                            let scope_arg = args.get("scope").and_then(Value::as_str);
+                            let scopes_vec: Vec<String> = match scope_arg {
+                                Some(s) => vec![s.to_string()],
+                                None => allowed.clone(),
+                            };
+                            let category = args.get("category").and_then(Value::as_str);
+                            let include_retired = args
+                                .get("include_retired")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let limit = args
+                                .get("limit")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                                .unwrap_or(50);
+                            let offset = args
+                                .get("offset")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                                .unwrap_or(0);
+                            store
+                                .query(&ntkg::ItemFilter {
+                                    scopes: &scopes_vec,
+                                    status: None,
+                                    valid_as_of: None,
+                                    category,
+                                    include_retired,
+                                    limit,
+                                    offset,
+                                })
+                                .and_then(|r| Ok(serde_json::to_value(r)?))
+                        }
+                        "ntkg_get" => store.dispatch_tool(name, &args).and_then(|val| {
+                            let sc = val
+                                .get("item")
+                                .and_then(|i| i.get("scope"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !allowed.iter().any(|a| a == sc) {
+                                Err(ntkg::NtkgError::new(
+                                    ntkg::ErrorCode::NotFound,
+                                    "fact not found in locked scopes",
+                                    "Query only facts within the server-locked scopes.",
+                                )
+                                .into())
+                            } else {
+                                Ok(val)
+                            }
+                        }),
+                        "ntkg_history" => store.dispatch_tool(name, &args).map(|mut val| {
+                            if let Some(arr) =
+                                val.get_mut("versions").and_then(Value::as_array_mut)
+                            {
+                                arr.retain(|v| {
+                                    v.get("scope")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sc| allowed.iter().any(|a| a == sc))
+                                });
+                                let n = arr.len();
+                                val["total"] = json!(n);
+                            }
+                            val
+                        }),
+                        "ntkg_conflicts" => store.dispatch_tool(name, &args).map(|mut val| {
+                            if let Some(arr) = val.get_mut("groups").and_then(Value::as_array_mut) {
+                                arr.retain(|g| {
+                                    g.get("scope")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|sc| allowed.iter().any(|a| a == sc))
+                                });
+                                let n = arr.len();
+                                val["total"] = json!(n);
+                            }
+                            val
+                        }),
+                        "ntkg_diff" => store.dispatch_tool(name, &args).map(|mut val| {
+                            for key in ["added", "retired"] {
+                                if let Some(arr) = val.get_mut(key).and_then(Value::as_array_mut) {
+                                    arr.retain(|v| {
+                                        v.get("scope")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|sc| allowed.iter().any(|a| a == sc))
+                                    });
+                                }
+                            }
+                            let na = val["added"].as_array().map_or(0, Vec::len);
+                            let nr = val["retired"].as_array().map_or(0, Vec::len);
+                            val["total_added"] = json!(na);
+                            val["total_retired"] = json!(nr);
+                            val
+                        }),
+                        _ => store.dispatch_tool(name, &args),
+                    }
+                } else {
+                    store.dispatch_tool(name, &args)
+                };
+
+                match dispatch_res {
                     Ok(val) => json!({
                         "jsonrpc": "2.0",
                         "id": id,

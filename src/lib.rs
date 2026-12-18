@@ -443,8 +443,24 @@ impl Ntkg {
     }
 
     /// Write a consistent, standalone, compacted SQLite snapshot to `path` via `VACUUM INTO`.
-    /// Fails closed if `path` already exists so backups never overwrite silently.
+    /// Fails closed if `path` already exists, is `:memory:` / URI syntax, or does not produce a file.
     pub fn snapshot_to(&self, path: &Path) -> Result<()> {
+        let path_str = path.to_str().ok_or_else(|| {
+            NtkgError::new(
+                ErrorCode::ValidationError,
+                "snapshot path is not valid UTF-8",
+                "Pass a valid UTF-8 file path to `snapshot_to`.",
+            )
+        })?;
+        let trimmed = path_str.trim();
+        if trimmed.is_empty() || trimmed == ":memory:" || trimmed.starts_with("file:") {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("invalid snapshot destination \"{path_str}\""),
+                "Pass a concrete filesystem path (not `:memory:` or a SQLite URI).",
+            )
+            .into());
+        }
         if path.exists() {
             return Err(NtkgError::new(
                 ErrorCode::ValidationError,
@@ -453,14 +469,15 @@ impl Ntkg {
             )
             .into());
         }
-        let path_str = path.to_str().ok_or_else(|| {
-            NtkgError::new(
-                ErrorCode::ValidationError,
-                "snapshot path is not valid UTF-8",
-                "Pass a valid UTF-8 file path to `snapshot_to`.",
-            )
-        })?;
         self.conn.execute("VACUUM INTO ?1", params![path_str])?;
+        if !path.is_file() {
+            return Err(NtkgError::new(
+                ErrorCode::StorageError,
+                format!("snapshot destination \"{}\" was not created on disk", path.display()),
+                "Check directory permissions and pass a concrete filesystem path.",
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -560,7 +577,7 @@ impl Ntkg {
         }
 
         tx.commit()?;
-        self.checkpoint_truncate()?;
+        let wal_truncated = self.checkpoint_truncate().is_ok();
 
         Ok(PurgeReport {
             scope: sc,
@@ -569,6 +586,7 @@ impl Ntkg {
             aliases_deleted,
             embeddings_deleted,
             sources_deleted,
+            wal_truncated,
         })
     }
 
@@ -603,6 +621,38 @@ impl Ntkg {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        // Ensure `rev_rec` is not earlier than any existing recorded/retired transaction timestamp
+        // so a revert never retires facts before they were written or alters historical snapshots.
+        let latest_tx: Option<String> = tx.query_row(
+            "SELECT MAX(ts) FROM (
+                SELECT MAX(recorded_at) AS ts FROM memory_items
+                UNION ALL
+                SELECT MAX(retired_recorded_at) AS ts FROM memory_items WHERE retired_recorded_at IS NOT NULL
+                UNION ALL
+                SELECT MAX(recorded_at) AS ts FROM memory_edges
+                UNION ALL
+                SELECT MAX(retired_recorded_at) AS ts FROM memory_edges WHERE retired_recorded_at IS NOT NULL
+                UNION ALL
+                SELECT MAX(recorded_at) AS ts FROM memory_aliases
+                UNION ALL
+                SELECT MAX(retired_recorded_at) AS ts FROM memory_aliases WHERE retired_recorded_at IS NOT NULL
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        if let Some(ref latest) = latest_tx {
+            if rev_rec < *latest {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!(
+                        "revert recorded_at \"{rev_rec}\" precedes latest existing transaction \"{latest}\""
+                    ),
+                    "Pass a `recorded_at` >= the store's latest transaction timestamp.",
+                )
+                .into());
+            }
+        }
 
         // Load facts known-active at `target_known` and facts currently active.
         let target_sql = format!(
@@ -730,28 +780,63 @@ impl Ntkg {
                 params![new_id, old.id],
             )?;
 
-            // Preserve lineage chain: link either the just-retired successor or the unreplaced old row.
-            match old.replaced_by.as_deref() {
-                Some(succ) if retired_set.contains(succ) => {
-                    tx.execute(
-                        "UPDATE memory_items SET replaced_by = ?1 WHERE id = ?2 AND replaced_by IS NULL",
-                        params![new_id, succ],
-                    )?;
+            // Preserve multi-generation lineage chain: walk forward from `old.id` along `replaced_by`
+            // (cycle-safe) to find the terminal node in `retired_set` (e.g. C in A -> B -> C) or `old.id`
+            // if unreplaced, and link it to `new_id`.
+            let mut chain_seen = HashSet::from([old.id.clone()]);
+            let mut cur_next = old.replaced_by.clone();
+            let mut link_target: Option<String> = if old.replaced_by.is_none() {
+                Some(old.id.clone())
+            } else {
+                None
+            };
+            while let Some(nid) = cur_next {
+                if !chain_seen.insert(nid.clone()) {
+                    break;
                 }
-                None => {
-                    tx.execute(
-                        "UPDATE memory_items SET replaced_by = ?1 WHERE id = ?2 AND replaced_by IS NULL",
-                        params![new_id, old.id],
-                    )?;
+                if retired_set.contains(&nid) {
+                    link_target = Some(nid.clone());
                 }
-                _ => {}
+                cur_next = tx
+                    .query_row(
+                        "SELECT replaced_by FROM memory_items WHERE id = ?1",
+                        params![nid],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten();
+            }
+            if let Some(target_id) = link_target {
+                tx.execute(
+                    "UPDATE memory_items SET replaced_by = ?1 WHERE id = ?2 AND replaced_by IS NULL",
+                    params![new_id, target_id],
+                )?;
             }
 
             id_map.insert(old.id.clone(), new_id.clone());
             reactivated_ids.push(new_id);
         }
 
-        // 3) Clone active edges known at `target_known` touching any reactivated item onto the new IDs.
+        // 3) Revert edges and aliases recorded or retired after `target_known`.
+        // 3a) Retire edges added after `target_known` (before cloning reactivated edges at `rev_rec`).
+        tx.execute(
+            "UPDATE memory_edges
+                SET retired_at = ?1, retired_recorded_at = ?2
+              WHERE recorded_at > ?3 AND retired_at IS NULL",
+            params![rev_at, rev_rec, target_known],
+        )?;
+        // 3b) Restore edges between unchanged items that were retired after `target_known`.
+        tx.execute(
+            "UPDATE memory_edges
+                SET retired_at = NULL, retired_recorded_at = NULL
+              WHERE recorded_at <= ?1
+                AND retired_at IS NOT NULL
+                AND COALESCE(retired_recorded_at, retired_at) > ?1
+                AND from_id IN (SELECT id FROM memory_items WHERE status = 'active' AND retired_at IS NULL)
+                AND to_id IN (SELECT id FROM memory_items WHERE status = 'active' AND retired_at IS NULL)",
+            params![target_known],
+        )?;
+        // 3c) Clone active edges known at `target_known` touching any reactivated item onto the new IDs.
         if !to_reactivate.is_empty() {
             let react_old_ids: HashSet<String> =
                 to_reactivate.iter().map(|i| i.id.clone()).collect();
@@ -799,6 +884,22 @@ impl Ntkg {
             }
         }
 
+        // 4) Revert aliases added or retired after `target_known`.
+        tx.execute(
+            "UPDATE memory_aliases
+                SET retired_at = ?1, retired_recorded_at = ?2
+              WHERE recorded_at > ?3 AND retired_at IS NULL",
+            params![rev_at, rev_rec, target_known],
+        )?;
+        tx.execute(
+            "UPDATE memory_aliases
+                SET retired_at = NULL, retired_recorded_at = NULL
+              WHERE recorded_at <= ?1
+                AND retired_at IS NOT NULL
+                AND COALESCE(retired_recorded_at, retired_at) > ?1",
+            params![target_known],
+        )?;
+
         tx.commit()?;
         Ok(RevertReport {
             known_as_of: target_known,
@@ -824,9 +925,38 @@ impl Ntkg {
             )
             .into());
         }
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        // Serialize DDL + additive migrations under BEGIN IMMEDIATE so concurrent openers cannot race.
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = self.init_schema_locked();
+        match res {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
+
+    fn init_schema_locked(&self) -> Result<()> {
+        let user_version: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if user_version > SCHEMA_VERSION {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!(
+                    "database schema version {user_version} is newer than this ntkg binary (supports up to {SCHEMA_VERSION})"
+                ),
+                "Upgrade ntkg before opening this database.",
+            )
+            .into());
+        }
         self.conn.execute_batch(
             "
-            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS memory_items (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 id TEXT UNIQUE NOT NULL,
@@ -1160,7 +1290,7 @@ impl Ntkg {
         recorded_at: &str,
     ) -> Result<usize> {
         let retired_at = validate_date(retired_at, "retired_at")?;
-        let recorded_at = validate_date(recorded_at, "recorded_at")?;
+        let recorded_at = validate_record_time(recorded_at, "recorded_at")?;
         let changed = self.conn.execute(
             "UPDATE memory_items
                 SET retired_at = ?1, retired_recorded_at = ?2
@@ -1633,6 +1763,32 @@ impl Ntkg {
             .into());
         }
 
+        let eff_from = edits.effective_from.clone().unwrap_or(draft.effective_from);
+        let approved_rec = match edits.recorded_at.as_deref() {
+            Some(r) => {
+                let norm = validate_record_time(r, "recorded_at")?;
+                if norm < draft.recorded_at {
+                    return Err(NtkgError::new(
+                        ErrorCode::ValidationError,
+                        format!(
+                            "approval recorded_at \"{norm}\" cannot precede draft recorded_at \"{}\"",
+                            draft.recorded_at
+                        ),
+                        "Pass `edits.recorded_at` >= the draft's `recorded_at`.",
+                    )
+                    .into());
+                }
+                norm
+            }
+            None => {
+                if eff_from > draft.recorded_at {
+                    eff_from.clone()
+                } else {
+                    draft.recorded_at.clone()
+                }
+            }
+        };
+
         let edited_item = NewMemoryItem {
             id: active_id.clone(),
             scope: edits.scope.clone().unwrap_or(draft.scope),
@@ -1646,8 +1802,8 @@ impl Ntkg {
             source_doc_id: draft.source_doc_id,
             source_quote: draft.source_quote,
             source_loc: draft.source_loc,
-            effective_from: edits.effective_from.clone().unwrap_or(draft.effective_from),
-            recorded_at: Some(draft.recorded_at),
+            effective_from: eff_from,
+            recorded_at: Some(approved_rec),
             retired_at: None,
             retired_recorded_at: None,
             replaced_by: None,
@@ -2819,17 +2975,21 @@ impl Ntkg {
                     let trust = jitem.source_trust.unwrap_or(SourceTrust::UserStated);
                     let ret_by = sanitize_opt(&jitem.retired_by, "retired_by")?;
                     let dec_by = sanitize_opt(&jitem.decided_by, "decided_by")?;
-                    if status == FactStatus::Active {
+                    if status == FactStatus::Active && c.retired_at.is_none() {
                         let out = insert_checked_tx_with_trust(&tx, &c, policy, None, trust)?;
                         report.conflicts.extend(out.conflicts);
                         report.superseded_ids.extend(out.superseded_ids);
                     } else {
                         validate_category_rule_tx(&tx, &c)?;
-                        verify_quote_against_source(
-                            &tx,
-                            c.source_doc_id.as_deref(),
-                            c.source_quote.as_deref(),
-                        )?;
+                        // Only verify quotes on unretired items; historical retired items may cite
+                        // an earlier revision of a source later updated via `add_source_with_replace`.
+                        if c.retired_at.is_none() {
+                            verify_quote_against_source(
+                                &tx,
+                                c.source_doc_id.as_deref(),
+                                c.source_quote.as_deref(),
+                            )?;
+                        }
                         tx.execute(
                             "INSERT INTO memory_items
                                 (id, scope, category, subject_key, title, body, source_doc_id, source_quote, source_loc,
