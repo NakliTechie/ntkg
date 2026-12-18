@@ -236,6 +236,7 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = DetailArg::Full)] detail: DetailArg,
         #[arg(long)] track_access: bool,
         #[arg(long)] boost_salience: bool,
+        #[arg(long)] max_context_chars: Option<usize>,
         #[arg(long)] context_only: bool,
     },
     /// LLM-free answerability check.
@@ -1291,6 +1292,7 @@ fn run(cli: Cli) -> Result<()> {
             detail,
             track_access,
             boost_salience,
+            max_context_chars,
             context_only,
         } => {
             let res = store.retrieve_with_options(
@@ -1310,6 +1312,7 @@ fn run(cli: Cli) -> Result<()> {
                     detail: detail.into(),
                     track_access,
                     boost_salience,
+                    max_context_chars,
                 },
             )?;
             if context_only {

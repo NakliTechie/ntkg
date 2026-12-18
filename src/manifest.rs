@@ -267,7 +267,8 @@ pub fn manifest() -> Value {
                         "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
                         "detail": { "type": "string", "enum": ["summary", "full"], "description": "Tiered context level: summary omits body and source_quote to save prompt tokens (default: full)" },
                         "track_access": { "type": "boolean", "description": "Opt-in: increment access_count on returned hits (default: false)" },
-                        "boost_salience": { "type": "boolean", "description": "Opt-in: boost BM25 rank by log(1 + access_count) (default: false)" }
+                        "boost_salience": { "type": "boolean", "description": "Opt-in: boost BM25 rank by log(1 + access_count) (default: false)" },
+                        "max_context_chars": { "type": "integer", "minimum": 1, "description": "Optional character budget for prompt_context (UTF-8 safe truncation)" }
                     }
                 }
             },

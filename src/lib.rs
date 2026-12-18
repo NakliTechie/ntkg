@@ -42,9 +42,9 @@ pub use types::{
     ConflictQueueReport, DetailLevel, DiffReport, ExtractIngestReport, FactStatus, GoldenCase,
     GoldenFailure, GoldenReport, GraphEmbedReport, HistoryReport, ImportReport, InsertOutcome,
     ItemDetail, ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge,
-    MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, PurgeReport, RejectOutcome,
-    RelatedHit, RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport,
-    SemanticReranker, SourceDoc, SourceRecord, SourceTrust, StagedNote, StoreStats,
+    MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, PurgeAuditEntry, PurgeReport,
+    RejectOutcome, RelatedHit, RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions,
+    RevertReport, SemanticReranker, SourceDoc, SourceRecord, SourceTrust, StagedNote, StoreStats,
 };
 
 /// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
@@ -488,9 +488,24 @@ impl Ntkg {
     }
 
     /// Permanently hard-delete all items, FTS5 entries, edges, aliases, embeddings, and unshared
-    /// source documents belonging to `scope`, then truncate the WAL. Returns counts only.
+    /// source documents belonging to `scope`, record a content-free row in `memory_purge_log`,
+    /// and truncate the WAL. Returns counts only.
     pub fn purge_scope(&mut self, scope: &str) -> Result<PurgeReport> {
+        let now = utc_now_rfc3339();
+        self.purge_scope_audited(scope, "system", &now)
+    }
+
+    /// Permanently hard-delete `scope` with explicit `actor` and `purged_at` timestamp persisted
+    /// into the content-free `memory_purge_log` audit table.
+    pub fn purge_scope_audited(
+        &mut self,
+        scope: &str,
+        actor: &str,
+        purged_at: &str,
+    ) -> Result<PurgeReport> {
         let sc = normalize_scope(scope)?;
+        let who = sanitize(actor, "actor")?;
+        let ts = validate_record_time(purged_at, "purged_at")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -602,6 +617,22 @@ impl Ntkg {
             }
         }
 
+        tx.execute(
+            "INSERT INTO memory_purge_log
+                (scope, purged_at, actor, items_deleted, edges_deleted, aliases_deleted, embeddings_deleted, sources_deleted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                sc,
+                ts,
+                who,
+                items_deleted as i64,
+                edges_deleted as i64,
+                aliases_deleted as i64,
+                embeddings_deleted as i64,
+                sources_deleted as i64
+            ],
+        )?;
+
         tx.commit()?;
         let wal_truncated = self.checkpoint_truncate().is_ok();
 
@@ -614,6 +645,35 @@ impl Ntkg {
             sources_deleted,
             wal_truncated,
         })
+    }
+
+    /// List durable content-free audit rows from `memory_purge_log` (newest first, bounded).
+    pub fn list_purge_log(&self, limit: usize) -> Result<Vec<PurgeAuditEntry>> {
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, scope, purged_at, actor, items_deleted, edges_deleted,
+                    aliases_deleted, embeddings_deleted, sources_deleted
+               FROM memory_purge_log
+              ORDER BY id DESC
+              LIMIT ?1",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![cap], |r| {
+            Ok(PurgeAuditEntry {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                purged_at: r.get(2)?,
+                actor: r.get(3)?,
+                items_deleted: r.get::<_, i64>(4)? as usize,
+                edges_deleted: r.get::<_, i64>(5)? as usize,
+                aliases_deleted: r.get::<_, i64>(6)? as usize,
+                embeddings_deleted: r.get::<_, i64>(7)? as usize,
+                sources_deleted: r.get::<_, i64>(8)? as usize,
+            })
+        })? {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Append retirements and re-activations so the current active state matches what was known
@@ -1078,6 +1138,18 @@ impl Ntkg {
             );
             CREATE INDEX IF NOT EXISTS idx_staging_scope_distilled
                 ON memory_staging(scope, distilled, recorded_at);
+
+            CREATE TABLE IF NOT EXISTS memory_purge_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope TEXT NOT NULL,
+                purged_at TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                items_deleted INTEGER NOT NULL,
+                edges_deleted INTEGER NOT NULL,
+                aliases_deleted INTEGER NOT NULL,
+                embeddings_deleted INTEGER NOT NULL,
+                sources_deleted INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS memory_edges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3895,8 +3967,10 @@ impl Ntkg {
             }
         }
 
-        let prompt_context =
-            format_prompt_context(&hits, &related, &missing_terms, &as_of, opts.detail);
+        let prompt_context = apply_context_budget(
+            format_prompt_context(&hits, &related, &missing_terms, &as_of, opts.detail),
+            opts.max_context_chars,
+        );
         Ok(RetrievalResult {
             answerable: true,
             query_terms: fts_terms,
@@ -4314,6 +4388,7 @@ impl Ntkg {
             detail: DetailLevel::Full,
             track_access: false,
             boost_salience: opts.boost_salience,
+            max_context_chars: None,
         };
         let mut res = self.retrieve_with_options(
             query,
@@ -4437,13 +4512,19 @@ impl Ntkg {
                     rh.item.body.clear();
                     rh.item.source_quote = None;
                 }
-                res.prompt_context = format_prompt_context(
-                    &res.hits,
-                    &res.related,
-                    &res.missing_terms,
-                    &as_of_v,
-                    opts.detail,
+                res.prompt_context = apply_context_budget(
+                    format_prompt_context(
+                        &res.hits,
+                        &res.related,
+                        &res.missing_terms,
+                        &as_of_v,
+                        opts.detail,
+                    ),
+                    opts.max_context_chars,
                 );
+            } else if opts.max_context_chars.is_some() {
+                res.prompt_context =
+                    apply_context_budget(res.prompt_context, opts.max_context_chars);
             }
             return Ok(res);
         }
@@ -4505,12 +4586,15 @@ impl Ntkg {
 
         res.answerable = !fused.is_empty();
         res.hits = fused;
-        res.prompt_context = format_prompt_context(
-            &res.hits,
-            &res.related,
-            &res.missing_terms,
-            &as_of_v,
-            opts.detail,
+        res.prompt_context = apply_context_budget(
+            format_prompt_context(
+                &res.hits,
+                &res.related,
+                &res.missing_terms,
+                &as_of_v,
+                opts.detail,
+            ),
+            opts.max_context_chars,
         );
         Ok(res)
     }
@@ -4724,6 +4808,10 @@ impl Ntkg {
                     .get("boost_salience")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let max_context_chars = args
+                    .get("max_context_chars")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
                 let scopes_vec = parse_scopes_arg(args)?;
                 let res = self.retrieve_with_options(
                     query,
@@ -4742,6 +4830,7 @@ impl Ntkg {
                         detail,
                         track_access,
                         boost_salience,
+                        max_context_chars,
                     },
                 )?;
                 Ok(serde_json::to_value(res)?)
@@ -5155,6 +5244,48 @@ fn format_provenance(item: &MemoryItem) -> String {
     if item.source_trust != SourceTrust::UserStated {
         out.push_str(&format!(" | trust:{}", item.source_trust.as_str()));
     }
+    out
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn apply_context_budget(ctx: String, max_chars: Option<usize>) -> String {
+    let Some(cap) = max_chars else {
+        return ctx;
+    };
+    if cap == 0 || ctx.chars().count() <= cap {
+        return ctx;
+    }
+    const SUFFIX: &str = "\n... [truncated to budget]";
+    let suffix_len = SUFFIX.chars().count();
+    if cap <= suffix_len {
+        return ctx.chars().take(cap).collect();
+    }
+    let keep = cap - suffix_len;
+    let mut out: String = ctx.chars().take(keep).collect();
+    out.push_str(SUFFIX);
     out
 }
 

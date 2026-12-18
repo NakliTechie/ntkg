@@ -3550,3 +3550,61 @@ fn e137_export_html_escapes_script_tags_and_includes_conflicts_and_edges() {
     assert!(!html.contains("alert(1)</script>"));
     assert!(html.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
 }
+
+#[test]
+fn e138_purge_audit_log_and_max_context_chars_budget() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let long_body = "Detailed engineering runbook policy. ".repeat(40);
+    s.insert(&item(
+        "big-1",
+        "company",
+        "ops",
+        None,
+        "Runbook Policy",
+        &long_body,
+        "2026-01-01",
+    ))
+    .unwrap();
+    s.insert(&item(
+        "del-1",
+        "user:gone",
+        "notes",
+        None,
+        "Private Note",
+        "Sensitive user text that must be erased.",
+        "2026-01-01",
+    ))
+    .unwrap();
+
+    // 1) max_context_chars caps prompt_context cleanly on UTF-8 char boundaries.
+    let res = s
+        .retrieve_with_options(
+            "runbook policy",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            None,
+            ntkg::RetrieveOptions {
+                max_context_chars: Some(120),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(res.prompt_context.chars().count() <= 120);
+    assert!(res.prompt_context.ends_with("[truncated to budget]"));
+
+    // 2) purge_scope_audited persists a content-free audit row in memory_purge_log.
+    let rep = s
+        .purge_scope_audited("user:gone", "dpo-bot", "2026-06-01T12:00:00Z")
+        .unwrap();
+    assert_eq!(rep.items_deleted, 1);
+
+    let log = s.list_purge_log(10).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].scope, "user:gone");
+    assert_eq!(log[0].actor, "dpo-bot");
+    assert_eq!(log[0].purged_at, "2026-06-01T12:00:00Z");
+    assert_eq!(log[0].items_deleted, 1);
+}

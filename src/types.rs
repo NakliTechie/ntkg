@@ -344,6 +344,8 @@ pub struct RetrieveOptions {
     pub detail: DetailLevel,
     pub track_access: bool,
     pub boost_salience: bool,
+    /// Optional character budget for `prompt_context` (truncates cleanly on UTF-8 boundaries).
+    pub max_context_chars: Option<usize>,
 }
 
 /// Lossless JSONL item wrapper carrying governance and actor audit fields alongside `NewMemoryItem`.
@@ -481,6 +483,20 @@ pub struct PurgeReport {
     /// reader blocked WAL truncation (the deletion itself is already committed).
     #[serde(default)]
     pub wal_truncated: bool,
+}
+
+/// Content-free durable audit log row written to `memory_purge_log` on every `purge_scope`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeAuditEntry {
+    pub id: i64,
+    pub scope: String,
+    pub purged_at: String,
+    pub actor: String,
+    pub items_deleted: usize,
+    pub edges_deleted: usize,
+    pub aliases_deleted: usize,
+    pub embeddings_deleted: usize,
+    pub sources_deleted: usize,
 }
 
 /// Audit report returned by `Ntkg::revert_to`.
