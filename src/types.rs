@@ -81,6 +81,10 @@ pub struct MemoryItem {
     pub status: FactStatus,
     #[serde(default)]
     pub source_trust: SourceTrust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -352,6 +356,33 @@ pub struct ImportReport {
     pub edges_imported: usize,
     pub conflicts: Vec<String>,
     pub superseded_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ItemEdits {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub subject_key: Option<Option<String>>,
+    #[serde(default)]
+    pub effective_from: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ItemFilter<'a> {
+    pub scopes: &'a [String],
+    pub status: Option<FactStatus>,
+    pub valid_as_of: Option<&'a str>,
+    pub category: Option<&'a str>,
+    pub include_retired: bool,
+    pub limit: usize,
+    pub offset: usize,
 }
 
 #[derive(Clone, Debug, Default)]

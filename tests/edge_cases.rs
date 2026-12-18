@@ -2340,3 +2340,162 @@ fn e117_mcp_malformed_scopes_rejected_and_lock_team_strips_scopes() {
         .unwrap_err();
     assert_eq!(classify_error(&bad).code, ErrorCode::ValidationError);
 }
+
+#[test]
+fn e118_transition_actors_retired_by_and_decided_by_surfaced() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("a1", "company", "ops", None, "Rule A", "Body A", "2026-01-01")).unwrap();
+    s.retire_by("a1", "2026-02-01", None, Some("admin@acme.com")).unwrap();
+    assert_eq!(s.get("a1").unwrap().item.retired_by.as_deref(), Some("admin@acme.com"));
+
+    s.insert_with_governance(
+        &item("p1", "company", "ops", None, "Draft 1", "Body 1", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    s.approve_by("p1", ConflictPolicy::Warn, None, Some("reviewer:priya")).unwrap();
+    assert_eq!(s.get("p1").unwrap().item.decided_by.as_deref(), Some("reviewer:priya"));
+
+    s.insert_with_governance(
+        &item("p2", "company", "ops", None, "Draft 2", "Body 2", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    s.reject_by("p2", Some("reviewer:arjun")).unwrap();
+    assert_eq!(s.get("p2").unwrap().item.decided_by.as_deref(), Some("reviewer:arjun"));
+}
+
+#[test]
+fn e119_approve_with_edits_links_draft_and_replaces_old_fact() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("old-1", "company", "hr", Some("leave"), "Leave Policy", "18 days.", "2025-01-01")).unwrap();
+    s.insert_with_governance(
+        &item("draft-1", "company", "hr", Some("leave"), "Leave Policy", "24 days typo.", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+
+    let out = s
+        .approve_with_edits(
+            "draft-1",
+            &ntkg::ItemEdits {
+                body: Some("22 days annual leave.".into()),
+                ..Default::default()
+            },
+            Some("old-1"),
+            ConflictPolicy::Warn,
+            Some("hr-lead"),
+            Some("new-1"),
+        )
+        .unwrap();
+    assert_eq!(out.id, "new-1");
+    assert_eq!(out.superseded_ids, vec!["old-1"]);
+
+    let active = s.get("new-1").unwrap().item;
+    assert_eq!(active.body, "22 days annual leave.");
+    assert_eq!(active.decided_by.as_deref(), Some("hr-lead"));
+    assert_eq!(active.source_trust, ntkg::SourceTrust::ExternalExtract);
+
+    // Draft is no longer counted as pending in stats or pending queries.
+    assert_eq!(s.stats().unwrap().pending_items, 0);
+    let draft_after = s.get("draft-1").unwrap().item;
+    assert_eq!(draft_after.status, ntkg::FactStatus::Active);
+    assert_eq!(draft_after.retired_by.as_deref(), Some("hr-lead"));
+
+    // Lineage from new-1 walks back to both draft-1 and old-1 without needing subject_key
+    let lin = s.lineage("new-1", 20).unwrap();
+    let ids: Vec<&str> = lin.versions.iter().map(|v| v.id.as_str()).collect();
+    assert!(ids.contains(&"old-1"));
+    assert!(ids.contains(&"draft-1"));
+    assert!(ids.contains(&"new-1"));
+}
+
+#[test]
+fn e120_query_item_filter_multi_scope_status_and_valid_as_of() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert_with_governance(
+        &item("q1", "dept:eng", "ops", None, "Eng Pending", "Body", "2026-01-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    s.insert_with_governance(
+        &item("q2", "project:apollo", "ops", None, "Apollo Pending", "Body", "2026-02-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    s.insert_with_governance(
+        &item("q3", "dept:hr", "ops", None, "HR Pending", "Body", "2026-02-01"),
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+
+    let scopes = vec!["dept:eng".to_string(), "project:apollo".to_string()];
+    let res = s
+        .query(&ntkg::ItemFilter {
+            scopes: &scopes,
+            status: Some(ntkg::FactStatus::Pending),
+            valid_as_of: Some("2026-03-01"),
+            category: Some("ops"),
+            include_retired: false,
+            limit: 20,
+            offset: 0,
+        })
+        .unwrap();
+    assert_eq!(res.total, 2);
+    let ids: Vec<&str> = res.items.iter().map(|i| i.id.as_str()).collect();
+    assert!(ids.contains(&"q1"));
+    assert!(ids.contains(&"q2"));
+    assert!(!ids.contains(&"q3"));
+
+    // Blank scope must fail closed rather than silently widening to all scopes.
+    let blank = vec![" ".to_string()];
+    let err = s
+        .query(&ntkg::ItemFilter {
+            scopes: &blank,
+            status: None,
+            valid_as_of: None,
+            category: None,
+            include_retired: false,
+            limit: 20,
+            offset: 0,
+        })
+        .unwrap_err();
+    assert_eq!(ntkg::classify_error(&err).code, ErrorCode::InvalidScope);
+}
+
+#[test]
+fn e121_bidirectional_lineage_without_subject_key() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item("c1", "company", "ops", None, "V1", "One", "2025-01-01")).unwrap();
+    s.supersede("c1", &item("c2", "company", "ops", None, "V2", "Two", "2026-01-01")).unwrap();
+    s.supersede("c2", &item("c3", "company", "ops", None, "V3", "Three", "2026-06-01")).unwrap();
+
+    // Starting from middle node c2 walks both backward to c1 and forward to c3
+    let lin = s.lineage("c2", 20).unwrap();
+    let ids: Vec<&str> = lin.versions.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(ids, vec!["c1", "c2", "c3"]);
+    assert!(!lin.truncated);
+
+    // Tight limit bounds traversal and flags truncation.
+    let capped = s.lineage("c2", 2).unwrap();
+    assert_eq!(capped.versions.len(), 2);
+    assert!(capped.truncated);
+}

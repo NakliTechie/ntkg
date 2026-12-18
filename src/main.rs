@@ -141,6 +141,7 @@ enum Cmd {
         #[arg(long)] id: String,
         #[arg(long)] retired_at: String,
         #[arg(long)] recorded_at: Option<String>,
+        #[arg(long)] retired_by: Option<String>,
     },
     /// Atomically merge duplicate active fact `from_id` into canonical active fact `into_id`.
     Merge {
@@ -154,10 +155,12 @@ enum Cmd {
         #[arg(long)] id: String,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
         #[arg(long)] expected_active_id: Option<String>,
+        #[arg(long)] decided_by: Option<String>,
     },
     /// Reject a pending fact while preserving an audit trail.
     Reject {
         #[arg(long)] id: String,
+        #[arg(long)] decided_by: Option<String>,
     },
     /// Atomically promote or transfer an active fact to a new scope (e.g. user:alice -> dept:eng -> company).
     Promote {
@@ -1062,8 +1065,14 @@ fn run(cli: Cli) -> Result<()> {
             id,
             retired_at,
             recorded_at,
+            retired_by,
         } => {
-            let out = store.retire(&id, &retired_at, recorded_at.as_deref())?;
+            let out = store.retire_by(
+                &id,
+                &retired_at,
+                recorded_at.as_deref(),
+                retired_by.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Merge {
@@ -1079,12 +1088,18 @@ fn run(cli: Cli) -> Result<()> {
             id,
             conflict_policy,
             expected_active_id,
+            decided_by,
         } => {
-            let out = store.approve(&id, conflict_policy.into(), expected_active_id.as_deref())?;
+            let out = store.approve_by(
+                &id,
+                conflict_policy.into(),
+                expected_active_id.as_deref(),
+                decided_by.as_deref(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        Cmd::Reject { id } => {
-            let out = store.reject(&id)?;
+        Cmd::Reject { id, decided_by } => {
+            let out = store.reject_by(&id, decided_by.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Promote {

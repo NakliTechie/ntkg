@@ -34,10 +34,10 @@ pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
 pub use types::{
     AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
     ConflictQueueReport, DetailLevel, DiffReport, FactStatus, HistoryReport, ImportReport,
-    InsertOutcome, ItemDetail, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem,
-    MergeOutcome, NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit, RetireOutcome,
-    RetrievalHit, RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc, SourceRecord,
-    SourceTrust, StoreStats,
+    InsertOutcome, ItemDetail, ItemEdits, ItemFilter, JsonlRecord, ListResult, MemoryAlias,
+    MemoryEdge, MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, RejectOutcome, RelatedHit,
+    RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, SemanticReranker, SourceDoc,
+    SourceRecord, SourceTrust, StoreStats,
 };
 
 const CONTROL: &[&str] = &[
@@ -61,7 +61,7 @@ const MAX_BOUNDED_LIMIT: usize = 200;
 
 const ITEM_COLS: &str = "id, scope, category, subject_key, title, body, source_doc_id, \
     source_quote, source_loc, effective_from, retired_at, recorded_at, retired_recorded_at, \
-    replaced_by, updated_by, status, source_trust";
+    replaced_by, updated_by, status, source_trust, retired_by, decided_by";
 
 pub struct Ntkg {
     conn: Connection,
@@ -437,6 +437,8 @@ impl Ntkg {
                 updated_by TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'active',
                 source_trust TEXT NOT NULL DEFAULT 'user_stated',
+                retired_by TEXT,
+                decided_by TEXT,
                 access_count INTEGER NOT NULL DEFAULT 0,
                 last_accessed_at TEXT
             );
@@ -540,6 +542,14 @@ impl Ntkg {
                 "ALTER TABLE memory_items ADD COLUMN source_trust TEXT NOT NULL DEFAULT 'user_stated'",
                 [],
             )?;
+        }
+        if !cols.contains("retired_by") {
+            self.conn
+                .execute("ALTER TABLE memory_items ADD COLUMN retired_by TEXT", [])?;
+        }
+        if !cols.contains("decided_by") {
+            self.conn
+                .execute("ALTER TABLE memory_items ADD COLUMN decided_by TEXT", [])?;
         }
 
         // Additive migration for bi-temporal columns on memory_aliases.
@@ -1042,7 +1052,19 @@ impl Ntkg {
         policy: ConflictPolicy,
         expected_active_id: Option<&str>,
     ) -> Result<ApproveOutcome> {
+        self.approve_by(id, policy, expected_active_id, None)
+    }
+
+    /// Approve a `pending` fact, recording optional `decided_by` actor while running conflict policy and CAS.
+    pub fn approve_by(
+        &mut self,
+        id: &str,
+        policy: ConflictPolicy,
+        expected_active_id: Option<&str>,
+        decided_by: Option<&str>,
+    ) -> Result<ApproveOutcome> {
         let id = sanitize_id(id, "id")?;
+        let actor = sanitize_opt(&decided_by.map(ToString::to_string), "decided_by")?;
         let expected = match expected_active_id {
             Some(e) => Some(sanitize_id(e, "expected_active_id")?),
             None => None,
@@ -1124,9 +1146,9 @@ impl Ntkg {
                     for old_id in &active_conflicts {
                         tx.execute(
                             "UPDATE memory_items
-                                SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3
-                              WHERE id = ?4 AND retired_at IS NULL",
-                            params![effective_from, recorded_at, id, old_id],
+                                SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3, retired_by = COALESCE(?4, retired_by)
+                              WHERE id = ?5 AND retired_at IS NULL",
+                            params![effective_from, recorded_at, id, actor, old_id],
                         )?;
                         superseded_ids.push(old_id.clone());
                     }
@@ -1135,8 +1157,8 @@ impl Ntkg {
         }
 
         tx.execute(
-            "UPDATE memory_items SET status = 'active' WHERE id = ?1",
-            params![id],
+            "UPDATE memory_items SET status = 'active', decided_by = COALESCE(?2, decided_by) WHERE id = ?1",
+            params![id, actor],
         )?;
         tx.commit()?;
         let conflicts = if policy == ConflictPolicy::Warn {
@@ -1152,9 +1174,138 @@ impl Ntkg {
         })
     }
 
+    /// Approve a `pending` draft with reviewer edits, creating an active fact linked back to the
+    /// draft (`draft.replaced_by = active_id`) and optionally retiring an explicit `replaces` ID.
+    pub fn approve_with_edits(
+        &mut self,
+        id: &str,
+        edits: &ItemEdits,
+        replaces: Option<&str>,
+        policy: ConflictPolicy,
+        decided_by: Option<&str>,
+        new_id: Option<&str>,
+    ) -> Result<ApproveOutcome> {
+        let draft_id = sanitize_id(id, "id")?;
+        let actor = sanitize_opt(&decided_by.map(ToString::to_string), "decided_by")?;
+        let replaces_id = match replaces {
+            Some(r) => Some(sanitize_id(r, "replaces")?),
+            None => None,
+        };
+        let active_id = match new_id {
+            Some(n) => sanitize_id(n, "new_id")?,
+            None => format!("{draft_id}-approved"),
+        };
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {ITEM_COLS} FROM memory_items WHERE id = ?1");
+        let draft = tx
+            .query_row(&sql, params![draft_id], row_to_item)
+            .optional()?
+            .ok_or_else(|| {
+                NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot approve_with_edits \"{draft_id}\": fact not found"),
+                    "Verify the draft ID with `ntkg get`.",
+                )
+            })?;
+        if draft.status != FactStatus::Pending || draft.retired_at.is_some() {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("cannot approve_with_edits \"{draft_id}\": fact is not an open pending draft"),
+                "Only unretired `pending` drafts can be approved with edits.",
+            )
+            .into());
+        }
+
+        let edited_item = NewMemoryItem {
+            id: active_id.clone(),
+            scope: edits.scope.clone().unwrap_or(draft.scope),
+            category: edits.category.clone().unwrap_or(draft.category),
+            subject_key: match &edits.subject_key {
+                Some(sk) => sk.clone(),
+                None => draft.subject_key,
+            },
+            title: edits.title.clone().unwrap_or(draft.title),
+            body: edits.body.clone().unwrap_or(draft.body),
+            source_doc_id: draft.source_doc_id,
+            source_quote: draft.source_quote,
+            source_loc: draft.source_loc,
+            effective_from: edits.effective_from.clone().unwrap_or(draft.effective_from),
+            recorded_at: Some(draft.recorded_at),
+            retired_at: None,
+            retired_recorded_at: None,
+            replaced_by: None,
+            updated_by: actor.clone().unwrap_or(draft.updated_by),
+        };
+        let clean = clean_new_item(&edited_item)?;
+
+        let mut superseded_ids = Vec::new();
+        if let Some(ref rep_id) = replaces_id {
+            let changed = tx.execute(
+                "UPDATE memory_items
+                    SET retired_at = ?1, retired_recorded_at = ?2, replaced_by = ?3, retired_by = COALESCE(?4, retired_by)
+                  WHERE id = ?5 AND retired_at IS NULL AND status = 'active'",
+                params![clean.effective_from, clean.recorded_at, active_id, actor, rep_id],
+            )?;
+            if changed == 0 {
+                return Err(NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("replaces target \"{rep_id}\" not found or already retired"),
+                    "Provide an active fact ID for `replaces`.",
+                )
+                .into());
+            }
+            superseded_ids.push(rep_id.clone());
+        }
+
+        let ins = insert_checked_tx_with_trust(&tx, &clean, policy, None, draft.source_trust)?;
+        if let Some(ref who) = actor {
+            for sid in &ins.superseded_ids {
+                tx.execute(
+                    "UPDATE memory_items SET retired_by = COALESCE(?2, retired_by) WHERE id = ?1",
+                    params![sid, who],
+                )?;
+            }
+        }
+        superseded_ids.extend(ins.superseded_ids);
+
+        // Stamp decided_by on the new active item and mark the pending draft as approved+superseded.
+        tx.execute(
+            "UPDATE memory_items SET decided_by = COALESCE(?2, decided_by) WHERE id = ?1",
+            params![active_id, actor],
+        )?;
+        tx.execute(
+            "UPDATE memory_items
+                SET status = 'active',
+                    retired_at = ?1,
+                    retired_recorded_at = ?2,
+                    replaced_by = ?3,
+                    retired_by = COALESCE(?4, retired_by),
+                    decided_by = COALESCE(?4, decided_by)
+              WHERE id = ?5",
+            params![clean.effective_from, clean.recorded_at, active_id, actor, draft_id],
+        )?;
+
+        tx.commit()?;
+        Ok(ApproveOutcome {
+            id: active_id,
+            status: FactStatus::Active,
+            conflicts: ins.conflicts,
+            superseded_ids,
+        })
+    }
+
     /// Reject a `pending` fact so it never enters active retrieval while keeping an audit record.
     pub fn reject(&mut self, id: &str) -> Result<RejectOutcome> {
+        self.reject_by(id, None)
+    }
+
+    /// Reject a `pending` fact, recording optional `decided_by` actor.
+    pub fn reject_by(&mut self, id: &str, decided_by: Option<&str>) -> Result<RejectOutcome> {
         let id = sanitize_id(id, "id")?;
+        let actor = sanitize_opt(&decided_by.map(ToString::to_string), "decided_by")?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1185,8 +1336,8 @@ impl Ntkg {
             }
         }
         tx.execute(
-            "UPDATE memory_items SET status = 'rejected' WHERE id = ?1",
-            params![id],
+            "UPDATE memory_items SET status = 'rejected', decided_by = COALESCE(?2, decided_by) WHERE id = ?1",
+            params![id, actor],
         )?;
         tx.commit()?;
         Ok(RejectOutcome {
@@ -1376,21 +1527,33 @@ impl Ntkg {
         retired_at: &str,
         recorded_at: Option<&str>,
     ) -> Result<RetireOutcome> {
+        self.retire_by(id, retired_at, recorded_at, None)
+    }
+
+    /// Retire an active fact, recording optional `retired_by` actor.
+    pub fn retire_by(
+        &mut self,
+        id: &str,
+        retired_at: &str,
+        recorded_at: Option<&str>,
+        retired_by: Option<&str>,
+    ) -> Result<RetireOutcome> {
         let id = sanitize(id, "id")?;
         let retired_at = validate_date(retired_at, "retired_at")?;
         let retired_recorded_at = match recorded_at {
             Some(r) => validate_record_time(r, "recorded_at")?,
             None => retired_at.clone(),
         };
+        let actor = sanitize_opt(&retired_by.map(ToString::to_string), "retired_by")?;
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE memory_items
-                SET retired_at = ?1, retired_recorded_at = ?2
-              WHERE id = ?3 AND retired_at IS NULL",
-            params![retired_at, retired_recorded_at, id],
+                SET retired_at = ?1, retired_recorded_at = ?2, retired_by = COALESCE(?3, retired_by)
+              WHERE id = ?4 AND retired_at IS NULL",
+            params![retired_at, retired_recorded_at, actor, id],
         )?;
         if changed == 0 {
             let exists: Option<Option<String>> = tx
@@ -1811,6 +1974,170 @@ impl Ntkg {
         })
     }
 
+    /// Multi-scope filtered listing for review queues and consoles (`scopes` checked via `json_each`).
+    pub fn query(&self, filter: &ItemFilter<'_>) -> Result<ListResult> {
+        let scopes_json: Option<String> = if filter.scopes.is_empty() {
+            None
+        } else {
+            let mut norm = Vec::with_capacity(filter.scopes.len());
+            let mut seen = HashSet::new();
+            for s in filter.scopes {
+                let ns = normalize_scope(s)?;
+                if seen.insert(ns.clone()) {
+                    norm.push(ns);
+                }
+            }
+            Some(serde_json::to_string(&norm)?)
+        };
+        let status_s = filter.status.map(|s| s.as_str().to_string());
+        let valid_as_of = match filter.valid_as_of {
+            Some(d) => Some(validate_date(d, "valid_as_of")?),
+            None => None,
+        };
+        let cat = match filter.category {
+            Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
+            None => None,
+        };
+        let cap = if filter.limit == 0 {
+            50
+        } else {
+            filter.limit.clamp(1, MAX_BOUNDED_LIMIT)
+        };
+        let inc_ret = if filter.include_retired { 1i64 } else { 0i64 };
+
+        let where_clause = "WHERE (?1 IS NULL OR scope IN (SELECT value FROM json_each(?1)))
+              AND (?2 IS NULL OR status = ?2)
+              AND (?3 IS NULL OR category = ?3)
+              AND (
+                  (?4 IS NOT NULL AND effective_from <= ?4 AND (retired_at IS NULL OR retired_at > ?4))
+                  OR (?4 IS NULL AND (?5 = 1 OR retired_at IS NULL))
+              )";
+        let count_sql = format!("SELECT COUNT(*) FROM memory_items {where_clause}");
+        let total: i64 = self.conn.query_row(
+            &count_sql,
+            params![scopes_json, status_s, cat, valid_as_of, inc_ret],
+            |r| r.get(0),
+        )?;
+
+        let sql = format!(
+            "SELECT {ITEM_COLS} FROM memory_items {where_clause}
+             ORDER BY recorded_at DESC, id ASC
+             LIMIT ?6 OFFSET ?7"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut items = Vec::new();
+        for row in stmt.query_map(
+            params![
+                scopes_json,
+                status_s,
+                cat,
+                valid_as_of,
+                inc_ret,
+                cap as i64,
+                filter.offset as i64
+            ],
+            row_to_item,
+        )? {
+            items.push(row?);
+        }
+        Ok(ListResult {
+            total: total as usize,
+            truncated: (filter.offset + items.len()) < (total as usize),
+            items,
+        })
+    }
+
+    /// Follow `replaced_by` both backward and forward from `id` (without requiring a `subject_key`)
+    /// to return the full version lineage of an item.
+    pub fn lineage(&self, id: &str, limit: usize) -> Result<HistoryReport> {
+        let start_id = sanitize_id(id, "id")?;
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
+        let sql = format!("SELECT {ITEM_COLS} FROM memory_items WHERE id = ?1");
+        let Some(seed) = self
+            .conn
+            .query_row(&sql, params![start_id], row_to_item)
+            .optional()?
+        else {
+            return Ok(HistoryReport {
+                query: start_id,
+                total: 0,
+                truncated: false,
+                versions: Vec::new(),
+            });
+        };
+
+        let max_nodes = cap.saturating_add(1);
+        let mut visited: HashSet<String> = HashSet::from([seed.id.clone()]);
+        let mut queue: std::collections::VecDeque<MemoryItem> =
+            std::collections::VecDeque::from([seed]);
+        let mut all: Vec<MemoryItem> = Vec::new();
+        let mut hit_cap = false;
+
+        let prev_sql =
+            format!("SELECT {ITEM_COLS} FROM memory_items WHERE replaced_by = ?1 LIMIT ?2");
+        let mut prev_stmt = self.conn.prepare(&prev_sql)?;
+        let next_sql = format!("SELECT {ITEM_COLS} FROM memory_items WHERE id = ?1");
+        let mut next_stmt = self.conn.prepare(&next_sql)?;
+
+        while let Some(cur) = queue.pop_front() {
+            if visited.len() < max_nodes {
+                let rem = (max_nodes - visited.len() + 1) as i64;
+                for row in prev_stmt.query_map(params![&cur.id, rem], row_to_item)? {
+                    let p = row?;
+                    if visited.contains(&p.id) {
+                        continue;
+                    }
+                    if visited.len() >= max_nodes {
+                        hit_cap = true;
+                        break;
+                    }
+                    visited.insert(p.id.clone());
+                    queue.push_back(p);
+                }
+            } else {
+                // Check if any unvisited predecessor exists to accurately flag truncation.
+                let mut probe = prev_stmt.query_map(params![&cur.id, max_nodes as i64], row_to_item)?;
+                for row in &mut probe {
+                    let p = row?;
+                    if !visited.contains(&p.id) {
+                        hit_cap = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(ref next_id) = cur.replaced_by {
+                if !visited.contains(next_id) {
+                    if visited.len() >= max_nodes {
+                        hit_cap = true;
+                    } else if let Some(n) = next_stmt
+                        .query_row(params![next_id], row_to_item)
+                        .optional()?
+                    {
+                        visited.insert(n.id.clone());
+                        queue.push_back(n);
+                    }
+                }
+            }
+            all.push(cur);
+        }
+
+        all.sort_by(|a, b| {
+            a.effective_from
+                .cmp(&b.effective_from)
+                .then_with(|| a.recorded_at.cmp(&b.recorded_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let total = all.len();
+        let truncated = hit_cap || total > cap;
+        all.truncate(cap);
+        Ok(HistoryReport {
+            query: start_id,
+            total,
+            truncated,
+            versions: all,
+        })
+    }
+
     /// Contradiction review queue: active facts sharing `(scope, category, subject_key)`.
     pub fn conflicts(&self, scope: Option<&str>, limit: usize) -> Result<ConflictQueueReport> {
         let scope_norm = match scope {
@@ -1953,7 +2280,7 @@ impl Ntkg {
             |r| r.get(0),
         )?;
         let pending_items: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM memory_items WHERE status = 'pending'",
+            "SELECT COUNT(*) FROM memory_items WHERE status = 'pending' AND retired_at IS NULL",
             [],
             |r| r.get(0),
         )?;
@@ -2370,7 +2697,7 @@ impl Ntkg {
                 "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                         m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                         m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                        m.status, m.source_trust,
+                        m.status, m.source_trust, m.retired_by, m.decided_by,
                         f.score
                    FROM (
                        SELECT rowid, rank AS score
@@ -2408,7 +2735,7 @@ impl Ntkg {
                 |r| {
                     Ok(RetrievalHit {
                         item: row_to_item(r)?,
-                        bm25: r.get(17)?,
+                        bm25: r.get(19)?,
                     })
                 },
             )? {
@@ -2424,7 +2751,7 @@ impl Ntkg {
                     "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                             m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                             m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                            m.status, m.source_trust,
+                            m.status, m.source_trust, m.retired_by, m.decided_by,
                             memory_fts.rank AS score
                        FROM memory_fts
                        CROSS JOIN memory_items m ON m.rowid = memory_fts.rowid
@@ -2454,7 +2781,7 @@ impl Ntkg {
                     |r| {
                         Ok(RetrievalHit {
                             item: row_to_item(r)?,
-                            bm25: r.get(17)?,
+                            bm25: r.get(19)?,
                         })
                     },
                 )? {
@@ -2606,7 +2933,7 @@ impl Ntkg {
                        m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                       m.status, m.source_trust
+                       m.status, m.source_trust, m.retired_by, m.decided_by
                   FROM walk w
                   JOIN memory_items m ON m.id = w.node_id
                  WHERE w.depth > 0
@@ -2799,7 +3126,7 @@ impl Ntkg {
             "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
                     m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
                     m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                    m.status, m.source_trust,
+                    m.status, m.source_trust, m.retired_by, m.decided_by,
                     e.scale, e.vec
                FROM memory_embeddings e
                JOIN memory_items m ON m.id = e.item_id
@@ -2821,8 +3148,8 @@ impl Ntkg {
             params![dim, scopes_json, as_of_v, known, cat_filter],
             |r| {
                 let item = row_to_item(r)?;
-                let scale: f64 = r.get(17)?;
-                let blob: Vec<u8> = r.get(18)?;
+                let scale: f64 = r.get(19)?;
+                let blob: Vec<u8> = r.get(20)?;
                 Ok((item, scale, blob))
             },
         )? {
@@ -2999,7 +3326,8 @@ impl Ntkg {
                 let id = require_str(args, "id")?;
                 let retired_at = require_str(args, "retired_at")?;
                 let recorded_at = args.get("recorded_at").and_then(Value::as_str);
-                let out = self.retire(id, retired_at, recorded_at)?;
+                let retired_by = args.get("retired_by").and_then(Value::as_str);
+                let out = self.retire_by(id, retired_at, recorded_at, retired_by)?;
                 Ok(serde_json::to_value(out)?)
             }
             "ntkg_merge" => {
@@ -3026,11 +3354,15 @@ impl Ntkg {
                     }
                 };
                 let expected = args.get("expected_active_id").and_then(Value::as_str);
-                Ok(serde_json::to_value(self.approve(id, policy, expected)?)?)
+                let decided_by = args.get("decided_by").and_then(Value::as_str);
+                Ok(serde_json::to_value(
+                    self.approve_by(id, policy, expected, decided_by)?,
+                )?)
             }
             "ntkg_reject" => {
                 let id = require_str(args, "id")?;
-                Ok(serde_json::to_value(self.reject(id)?)?)
+                let decided_by = args.get("decided_by").and_then(Value::as_str);
+                Ok(serde_json::to_value(self.reject_by(id, decided_by)?)?)
             }
             "ntkg_promote" => {
                 let id = require_str(args, "id")?;
@@ -3503,6 +3835,8 @@ fn row_to_item_offset(r: &rusqlite::Row<'_>, o: usize) -> rusqlite::Result<Memor
         updated_by: r.get(o + 14)?,
         status: FactStatus::from_db(&r.get::<_, String>(o + 15)?),
         source_trust: SourceTrust::from_db(&r.get::<_, String>(o + 16)?),
+        retired_by: r.get(o + 17)?,
+        decided_by: r.get(o + 18)?,
     })
 }
 
