@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.9.2" src="https://img.shields.io/badge/release-v0.9.2-0f172a?style=flat-square"/>
+  <img alt="version 0.10.0" src="https://img.shields.io/badge/release-v0.10.0-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
   <img alt="single binary 3.2 MB" src="https://img.shields.io/badge/binary-3.2%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
@@ -22,9 +22,9 @@
 |---|---|
 | crates.io CLI | `cargo install ntkg` |
 | Prebuilt binary | Download macOS, Linux, or Windows archives + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NakliTechie/ntkg/releases) |
-| Rust crate (default) | `ntkg = "0.9"` |
-| Embed with custom SQLite / SQLCipher | `ntkg = { version = "0.9", default-features = false }` + `Ntkg::from_connection(conn)` |
-| Optional embeddings | `ntkg = { version = "0.9", features = ["http-adapters"] }` |
+| Rust crate (default) | `ntkg = "0.10"` |
+| Embed with custom SQLite / SQLCipher | `ntkg = { version = "0.10", default-features = false }` + `Ntkg::from_connection(conn)` |
+| Optional embeddings / LLM extract | `ntkg = { version = "0.10", features = ["http-adapters", "llm-extract"] }` |
 
 Run `ntkg` against any `.sqlite` path; it initializes the schema automatically, writes facts with valid and transaction dates, and serves the same 18 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp` (or generate ready-to-drop config with `ntkg init-hooks claude|cursor|codex`), or run your first write and query:
 
@@ -81,6 +81,8 @@ ntkg diff | stats      # audit transaction windows or inspect counts and compact
 ntkg import | export   # losslessly import or export JSONL sources, items, aliases, edges
 ntkg ingest-md <dir>   # 2-level Markdown/Obsidian outlines with byte-range pointers (--changed-only)
 ntkg import-okf | export-okf # interoperate with Open Knowledge Format (OKF v0.3) bundles
+ntkg import-ttl | export-ttl # interoperate with zero-dependency RDF-Turtle (text/turtle)
+ntkg stage | export-html     # buffer session notes or export a zero-server offline HTML explorer
 ntkg init-hooks | embed # print Claude/Cursor/Codex hook config or populate local embeddings
 ntkg bench | eval      # 10K/100K latency benchmark, 20-case eval, or --golden <cases.jsonl>
 ntkg mcp | manifest    # serve 18 tools over stdio JSON-RPC 2.0 or print canonical schema
@@ -96,7 +98,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 206 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 213 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 

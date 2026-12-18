@@ -156,6 +156,7 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
         #[arg(long)] expected_active_id: Option<String>,
         #[arg(long)] decided_by: Option<String>,
+        #[arg(long)] approved_at: Option<String>,
     },
     /// Reject a pending fact while preserving an audit trail.
     Reject {
@@ -337,6 +338,10 @@ enum Cmd {
     ImportTtl {
         #[arg(long, default_value = "-")] file: String,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+    },
+    /// Export a self-contained, zero-server offline HTML Explorer (`-` for stdout).
+    ExportHtml {
+        #[arg(long, default_value = "ntkg-explorer.html")] file: String,
     },
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp {
@@ -1161,12 +1166,14 @@ fn run(cli: Cli) -> Result<()> {
             conflict_policy,
             expected_active_id,
             decided_by,
+            approved_at,
         } => {
-            let out = store.approve_by(
+            let out = store.approve_at(
                 &id,
                 conflict_policy.into(),
                 expected_active_id.as_deref(),
                 decided_by.as_deref(),
+                approved_at.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
@@ -1514,6 +1521,17 @@ fn run(cli: Cli) -> Result<()> {
                 store.import_ttl(BufReader::new(f), conflict_policy.into())?
             };
             println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Cmd::ExportHtml { file } => {
+            let rep = if file == "-" {
+                store.export_html(io::stdout().lock())?
+            } else {
+                let f = File::create(&file)?;
+                store.export_html(BufWriter::new(f))?
+            };
+            if file != "-" {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            }
         }
         Cmd::Mcp {
             lock_team,

@@ -15,6 +15,7 @@
 pub mod error;
 #[cfg(feature = "llm-extract")]
 pub mod extract;
+pub mod html;
 pub mod manifest;
 pub mod markdown;
 pub mod rdf;
@@ -32,6 +33,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
 pub use error::{classify_error, ErrorCode, NtkgError};
+pub use html::HtmlExportReport;
 pub use manifest::{manifest, TOOL_NAMES};
 pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
 pub use rdf::{TtlExportReport, TtlImportReport};
@@ -532,6 +534,15 @@ impl Ntkg {
                 candidate_sources.insert(row?);
             }
         }
+        {
+            let mut sstmt = tx.prepare(
+                "SELECT DISTINCT source_doc_id FROM memory_staging
+                  WHERE source_doc_id IS NOT NULL AND scope = ?1",
+            )?;
+            for row in sstmt.query_map(params![sc], |r| r.get::<_, String>(0))? {
+                candidate_sources.insert(row?);
+            }
+        }
 
         // Remove external-content FTS5 entries BEFORE deleting rows from memory_items.
         {
@@ -578,7 +589,12 @@ impl Ntkg {
                 params![doc_id],
                 |r| r.get(0),
             )?;
-            if item_refs == 0 && edge_refs == 0 {
+            let stage_refs: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memory_staging WHERE source_doc_id = ?1",
+                params![doc_id],
+                |r| r.get(0),
+            )?;
+            if item_refs == 0 && edge_refs == 0 && stage_refs == 0 {
                 sources_deleted += tx.execute(
                     "DELETE FROM memory_sources WHERE doc_id = ?1",
                     params![doc_id],
@@ -1676,25 +1692,55 @@ impl Ntkg {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, Option<String>, String, String, String)> = tx
+        struct PendingRow {
+            scope: String,
+            category: String,
+            subject_key: Option<String>,
+            source_doc_id: Option<String>,
+            source_quote: Option<String>,
+            effective_from: String,
+            recorded_at: String,
+            status: String,
+        }
+        let row: Option<PendingRow> = tx
             .query_row(
-                "SELECT scope, category, subject_key, effective_from, recorded_at, status
+                "SELECT scope, category, subject_key, source_doc_id, source_quote, effective_from, recorded_at, status
                    FROM memory_items WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok(PendingRow {
+                        scope: r.get(0)?,
+                        category: r.get(1)?,
+                        subject_key: r.get(2)?,
+                        source_doc_id: r.get(3)?,
+                        source_quote: r.get(4)?,
+                        effective_from: r.get(5)?,
+                        recorded_at: r.get(6)?,
+                        status: r.get(7)?,
+                    })
+                },
             )
             .optional()?;
-        let (scope, category, subject_key, effective_from, recorded_at, status) = match row {
-            None => {
-                return Err(NtkgError::new(
-                    ErrorCode::NotFound,
-                    format!("cannot approve \"{id}\": fact not found"),
-                    "Verify the fact ID with `ntkg get` or `ntkg list`.",
-                )
-                .into());
-            }
-            Some(r) => r,
-        };
+        let PendingRow {
+            scope,
+            category,
+            subject_key,
+            source_doc_id,
+            source_quote,
+            effective_from,
+            recorded_at,
+            status,
+        } = match row {
+                None => {
+                    return Err(NtkgError::new(
+                        ErrorCode::NotFound,
+                        format!("cannot approve \"{id}\": fact not found"),
+                        "Verify the fact ID with `ntkg get` or `ntkg list`.",
+                    )
+                    .into());
+                }
+                Some(r) => r,
+            };
         if status != "pending" {
             return Err(NtkgError::new(
                 ErrorCode::ValidationError,
@@ -1702,6 +1748,41 @@ impl Ntkg {
                 "Only `pending` facts can be approved.",
             )
             .into());
+        }
+        // Enforce any registered category write rules before activating a pending draft.
+        let rule_row: Option<(i64, i64, i64)> = tx
+            .query_row(
+                "SELECT require_subject_key, require_source_doc, require_source_quote
+                   FROM memory_category_rules WHERE category = ?1",
+                params![category],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((rsk, rsd, rsq)) = rule_row {
+            if rsk != 0 && subject_key.is_none() {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!("category \"{category}\" requires `subject_key` before approval"),
+                    "Use `approve_with_edits` to supply a `subject_key`.",
+                )
+                .into());
+            }
+            if rsd != 0 && source_doc_id.is_none() {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!("category \"{category}\" requires `source_doc_id` before approval"),
+                    "Attach a registered `source_doc_id` before approving.",
+                )
+                .into());
+            }
+            if rsq != 0 && source_quote.is_none() {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    format!("category \"{category}\" requires `source_quote` before approval"),
+                    "Attach a verbatim `source_quote` before approving.",
+                )
+                .into());
+            }
         }
         if let Some(ref ts) = approved_ts {
             if ts < &recorded_at {
@@ -1929,6 +2010,7 @@ impl Ntkg {
                 SET status = 'active',
                     retired_at = ?1,
                     retired_recorded_at = ?2,
+                    approved_at = ?2,
                     replaced_by = ?3,
                     retired_by = COALESCE(?4, retired_by),
                     decided_by = COALESCE(?4, decided_by)
@@ -3054,7 +3136,21 @@ impl Ntkg {
                     let ret_by = sanitize_opt(&jitem.retired_by, "retired_by")?;
                     let dec_by = sanitize_opt(&jitem.decided_by, "decided_by")?;
                     let app_at = match jitem.approved_at.as_deref() {
-                        Some(r) if !r.trim().is_empty() => Some(validate_record_time(r, "approved_at")?),
+                        Some(r) if !r.trim().is_empty() => {
+                            let ts = validate_record_time(r, "approved_at")?;
+                            if ts < c.recorded_at {
+                                return Err(NtkgError::new(
+                                    ErrorCode::ValidationError,
+                                    format!(
+                                        "approved_at \"{ts}\" cannot precede recorded_at \"{}\"",
+                                        c.recorded_at
+                                    ),
+                                    "Ensure `approved_at` >= `recorded_at` in JSONL.",
+                                )
+                                .into());
+                            }
+                            Some(ts)
+                        }
                         _ => None,
                     };
                     if status == FactStatus::Active && c.retired_at.is_none() {
@@ -3842,6 +3938,11 @@ impl Ntkg {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![item_id, model, vector.len() as i64, scale as f64, qvec],
         )?;
+        // Drop any stale graph-propagated vector for this item until `propagate_embeddings` runs again.
+        let _ = self.conn.execute(
+            "DELETE FROM memory_graph_embeddings WHERE item_id = ?1",
+            params![item_id],
+        )?;
         Ok(())
     }
 
@@ -4277,49 +4378,52 @@ impl Ntkg {
             }
         }
 
-        // 2b. Scan optional graph-modified embeddings (`memory_graph_embeddings`) under the same guards.
-        let mut gvec_stmt = self.conn.prepare_cached(
-            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
-                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                    m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
-                    e.scale, e.vec
-               FROM memory_graph_embeddings e
-               JOIN memory_items m ON m.id = e.item_id
-              WHERE e.dim = ?1
-                AND m.status = 'active'
-                AND m.scope IN (SELECT value FROM json_each(?2))
-                AND (?5 IS NULL OR m.category = ?5)
-                AND COALESCE(m.approved_at, m.recorded_at) <= ?4
-                AND m.effective_from <= ?3
-                AND (
-                    m.retired_at IS NULL
-                    OR m.retired_at > ?3
-                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
-                )",
-        )?;
+        // 2b. Scan optional graph-modified embeddings (`memory_graph_embeddings`) only for live
+        // (non-time-travel) queries so post-checkpoint edges never influence historical `known_as_of` snapshots.
         let mut gvec_scored: Vec<(f64, MemoryItem)> = Vec::new();
-        for row in gvec_stmt.query_map(
-            params![dim, scopes_json, as_of_v, known, cat_filter],
-            |r| {
-                let item = row_to_item(r)?;
-                let scale: f64 = r.get(20)?;
-                let blob: Vec<u8> = r.get(21)?;
-                Ok((item, scale, blob))
-            },
-        )? {
-            let (item, scale, blob) = row?;
-            if blob.len() != qvec.len() {
-                continue;
-            }
-            let dot: f64 = qvec
-                .iter()
-                .zip(blob.iter())
-                .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
-                .sum();
-            let cos = dot / q_norm;
-            if cos > 0.25 {
-                gvec_scored.push((cos, item));
+        if known_as_of.is_none() {
+            let mut gvec_stmt = self.conn.prepare_cached(
+                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
+                        e.scale, e.vec
+                   FROM memory_graph_embeddings e
+                   JOIN memory_items m ON m.id = e.item_id
+                  WHERE e.dim = ?1
+                    AND m.status = 'active'
+                    AND m.scope IN (SELECT value FROM json_each(?2))
+                    AND (?5 IS NULL OR m.category = ?5)
+                    AND COALESCE(m.approved_at, m.recorded_at) <= ?4
+                    AND m.effective_from <= ?3
+                    AND (
+                        m.retired_at IS NULL
+                        OR m.retired_at > ?3
+                        OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
+                    )",
+            )?;
+            for row in gvec_stmt.query_map(
+                params![dim, scopes_json, as_of_v, known, cat_filter],
+                |r| {
+                    let item = row_to_item(r)?;
+                    let scale: f64 = r.get(20)?;
+                    let blob: Vec<u8> = r.get(21)?;
+                    Ok((item, scale, blob))
+                },
+            )? {
+                let (item, scale, blob) = row?;
+                if blob.len() != qvec.len() {
+                    continue;
+                }
+                let dot: f64 = qvec
+                    .iter()
+                    .zip(blob.iter())
+                    .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
+                    .sum();
+                let cos = dot / q_norm;
+                if cos > 0.25 {
+                    gvec_scored.push((cos, item));
+                }
             }
         }
 
@@ -4516,8 +4620,9 @@ impl Ntkg {
                 };
                 let expected = args.get("expected_active_id").and_then(Value::as_str);
                 let decided_by = args.get("decided_by").and_then(Value::as_str);
+                let approved_at = args.get("approved_at").and_then(Value::as_str);
                 Ok(serde_json::to_value(
-                    self.approve_by(id, policy, expected, decided_by)?,
+                    self.approve_at(id, policy, expected, decided_by, approved_at)?,
                 )?)
             }
             "ntkg_reject" => {

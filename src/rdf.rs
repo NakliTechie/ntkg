@@ -70,8 +70,48 @@ fn ttl_unescape(s: &str) -> Result<String> {
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),
                 Some('t') => out.push('\t'),
-                Some(other) => out.push(other),
-                None => break,
+                Some('u') => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if hex.len() != 4 {
+                        return Err(NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("incomplete \\u escape in Turtle string: {s}"),
+                            "Use 4 hex digits after \\u in Turtle strings.",
+                        )
+                        .into());
+                    }
+                    let cp = u32::from_str_radix(&hex, 16).map_err(|_| {
+                        NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("invalid hex in \\u{hex} escape"),
+                            "Use valid hexadecimal digits after \\u.",
+                        )
+                    })?;
+                    let ch = char::from_u32(cp).ok_or_else(|| {
+                        NtkgError::new(
+                            ErrorCode::ValidationError,
+                            format!("invalid Unicode scalar value \\u{hex}"),
+                            "Use a valid Unicode scalar value.",
+                        )
+                    })?;
+                    out.push(ch);
+                }
+                Some(other) => {
+                    return Err(NtkgError::new(
+                        ErrorCode::ValidationError,
+                        format!("unsupported escape sequence \\{other} in Turtle string"),
+                        "Use standard Turtle escapes (\\\\, \\\", \\n, \\r, \\t, \\uXXXX).",
+                    )
+                    .into());
+                }
+                None => {
+                    return Err(NtkgError::new(
+                        ErrorCode::ValidationError,
+                        "trailing backslash in Turtle string",
+                        "Escape backslashes as \\\\.",
+                    )
+                    .into());
+                }
             }
         } else {
             out.push(c);
@@ -185,6 +225,10 @@ impl Ntkg {
             if let Some(ref q) = e.source_quote {
                 writeln!(writer, "    ntkg:sourceQuote {} ;", ttl_escape(q))?;
             }
+            if let Some(ref quals) = e.qualifiers {
+                let qjson = serde_json::to_string(quals)?;
+                writeln!(writer, "    ntkg:qualifiers {} ;", ttl_escape(&qjson))?;
+            }
             writeln!(writer, "    ntkg:edgeRecord \"true\" .")?;
             writeln!(writer)?;
         }
@@ -248,6 +292,14 @@ impl Ntkg {
                 }
             }
         }
+        if cur_kind.is_some() {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "unterminated Turtle block at end of input (missing trailing `.`)",
+                "Terminate every ntkg:Fact / ntkg:Edge block with ` .`.",
+            )
+            .into());
+        }
 
         let tx = self
             .conn
@@ -290,18 +342,50 @@ impl Ntkg {
                         updated_by: req("ntkg:updatedBy")?,
                     };
                     let c = clean_new_item(&item)?;
-                    let status = props
-                        .get("ntkg:status")
-                        .map(|s| FactStatus::from_db(s))
-                        .unwrap_or(FactStatus::Active);
-                    let trust = props
-                        .get("ntkg:sourceTrust")
-                        .map(|s| SourceTrust::from_db(s))
-                        .unwrap_or(SourceTrust::UserStated);
+                    let status = match props.get("ntkg:status").map(String::as_str) {
+                        None | Some("active") => FactStatus::Active,
+                        Some("pending") => FactStatus::Pending,
+                        Some("rejected") => FactStatus::Rejected,
+                        Some(other) => {
+                            return Err(NtkgError::new(
+                                ErrorCode::ValidationError,
+                                format!("invalid ntkg:status \"{other}\" in Turtle import"),
+                                "Use `active`, `pending`, or `rejected`.",
+                            )
+                            .into());
+                        }
+                    };
+                    let trust = match props.get("ntkg:sourceTrust").map(String::as_str) {
+                        None | Some("user_stated") => SourceTrust::UserStated,
+                        Some("verified_source") => SourceTrust::VerifiedSource,
+                        Some("external_extract") => SourceTrust::ExternalExtract,
+                        Some(other) => {
+                            return Err(NtkgError::new(
+                                ErrorCode::ValidationError,
+                                format!("invalid ntkg:sourceTrust \"{other}\" in Turtle import"),
+                                "Use `user_stated`, `verified_source`, or `external_extract`.",
+                            )
+                            .into());
+                        }
+                    };
                     let ret_by = sanitize_opt(&props.get("ntkg:retiredBy").cloned(), "retired_by")?;
                     let dec_by = sanitize_opt(&props.get("ntkg:decidedBy").cloned(), "decided_by")?;
                     let app_at = match props.get("ntkg:approvedAt").map(String::as_str) {
-                        Some(r) if !r.trim().is_empty() => Some(validate_record_time(r, "approved_at")?),
+                        Some(r) if !r.trim().is_empty() => {
+                            let ts = validate_record_time(r, "approved_at")?;
+                            if ts < c.recorded_at {
+                                return Err(NtkgError::new(
+                                    ErrorCode::ValidationError,
+                                    format!(
+                                        "approved_at \"{ts}\" cannot precede recorded_at \"{}\"",
+                                        c.recorded_at
+                                    ),
+                                    "Ensure ntkg:approvedAt >= ntkg:recordedAt.",
+                                )
+                                .into());
+                            }
+                            Some(ts)
+                        }
                         _ => None,
                     };
                     if status == FactStatus::Active && c.retired_at.is_none() {
@@ -362,6 +446,7 @@ impl Ntkg {
                     let from_id = sanitize_id(&req("ntkg:from")?, "from_id")?;
                     let rel = sanitize(&req("ntkg:relType")?, "rel_type")?;
                     let to_id = sanitize_id(&req("ntkg:to")?, "to_id")?;
+                    crate::validate_edge_category_rule(&tx, &from_id, &rel)?;
                     let eff = validate_date(&req("ntkg:effectiveFrom")?, "effective_from")?;
                     let ret = match props.get("ntkg:retiredAt").map(String::as_str) {
                         Some(r) if !r.trim().is_empty() => Some(validate_date(r, "retired_at")?),
@@ -379,6 +464,15 @@ impl Ntkg {
                     };
                     let sdoc = sanitize_opt(&props.get("ntkg:sourceDocId").cloned(), "source_doc_id")?;
                     let squote = sanitize_opt(&props.get("ntkg:sourceQuote").cloned(), "source_quote")?;
+                    let quals = match props.get("ntkg:qualifiers").map(String::as_str) {
+                        Some(raw) if !raw.trim().is_empty() => {
+                            let parsed: serde_json::Value = serde_json::from_str(raw)?;
+                            let s = serde_json::to_string(&parsed)?;
+                            let _ = sanitize(&s, "qualifiers")?;
+                            Some(s)
+                        }
+                        _ => None,
+                    };
                     if ret.is_none() {
                         verify_quote_against_source(&tx, sdoc.as_deref(), squote.as_deref())?;
                     }
@@ -386,14 +480,15 @@ impl Ntkg {
                         "INSERT INTO memory_edges
                             (from_id, rel_type, to_id, effective_from, retired_at, recorded_at, retired_recorded_at,
                              source_doc_id, source_quote, qualifiers)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                          ON CONFLICT(from_id, rel_type, to_id, effective_from)
                          DO UPDATE SET
                             retired_at = excluded.retired_at,
                             retired_recorded_at = COALESCE(excluded.retired_recorded_at, memory_edges.retired_recorded_at),
                             source_doc_id = COALESCE(excluded.source_doc_id, memory_edges.source_doc_id),
-                            source_quote = COALESCE(excluded.source_quote, memory_edges.source_quote)",
-                        params![from_id, rel, to_id, eff, ret, rec, rrec, sdoc, squote],
+                            source_quote = COALESCE(excluded.source_quote, memory_edges.source_quote),
+                            qualifiers = COALESCE(excluded.qualifiers, memory_edges.qualifiers)",
+                        params![from_id, rel, to_id, eff, ret, rec, rrec, sdoc, squote, quals],
                     )?;
                     report.edges_imported += 1;
                 }

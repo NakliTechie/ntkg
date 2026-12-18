@@ -3493,3 +3493,60 @@ fn e136_rdf_turtle_export_import_roundtrip_preserves_governance_and_edges() {
     assert_eq!(d2.status, ntkg::FactStatus::Pending);
     assert_eq!(d2.source_trust, ntkg::SourceTrust::ExternalExtract);
 }
+
+#[test]
+fn e137_export_html_escapes_script_tags_and_includes_conflicts_and_edges() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    s.insert_checked(
+        &item(
+            "xss-1",
+            "company",
+            "ops",
+            Some("policy"),
+            "Safe </script><script>alert(1)</script>",
+            "Body with & and > characters.",
+            "2026-01-01",
+        ),
+        ConflictPolicy::Warn,
+    )
+    .unwrap();
+    s.insert_checked(
+        &item(
+            "xss-2",
+            "company",
+            "ops",
+            Some("policy"),
+            "Second active",
+            "Triggers open conflict.",
+            "2026-01-02",
+        ),
+        ConflictPolicy::Warn,
+    )
+    .unwrap();
+    s.add_edge(&MemoryEdge {
+        from_id: "xss-1".into(),
+        rel_type: "related".into(),
+        to_id: "xss-2".into(),
+        effective_from: "2026-01-02".into(),
+        retired_at: None,
+        recorded_at: None,
+        retired_recorded_at: None,
+        source_doc_id: None,
+        source_quote: None,
+        qualifiers: None,
+    })
+    .unwrap();
+
+    let mut buf = Vec::new();
+    let rep = s.export_html(&mut buf).unwrap();
+    assert_eq!(rep.items_exported, 2);
+    assert_eq!(rep.edges_exported, 1);
+    assert_eq!(rep.conflicts_exported, 1);
+    assert!(!rep.truncated);
+
+    let html = String::from_utf8(buf).unwrap();
+    assert!(html.contains("<!doctype html>"));
+    // Raw </script> inside JSON payload must be escaped as \u003c/script\u003e.
+    assert!(!html.contains("alert(1)</script>"));
+    assert!(html.contains("\\u003c/script\\u003e\\u003cscript\\u003ealert(1)\\u003c/script\\u003e"));
+}

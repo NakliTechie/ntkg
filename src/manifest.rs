@@ -110,7 +110,8 @@ pub fn manifest() -> Value {
                         "id": { "type": "string" },
                         "conflict_policy": { "type": "string", "enum": ["reject", "warn", "auto_supersede"] },
                         "expected_active_id": { "type": "string" },
-                        "decided_by": { "type": "string", "description": "Optional reviewer who approved this fact" }
+                        "decided_by": { "type": "string", "description": "Optional reviewer who approved this fact" },
+                        "approved_at": { "type": "string", "description": "Optional transaction timestamp YYYY-MM-DD or RFC 3339 UTC for sub-approval known_as_of/revert_to" }
                     }
                 }
             },
