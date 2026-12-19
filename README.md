@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.10.4" src="https://img.shields.io/badge/release-v0.10.4-0f172a?style=flat-square"/>
+  <img alt="version 0.11.0" src="https://img.shields.io/badge/release-v0.11.0-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
   <img alt="single binary 3.6 MB" src="https://img.shields.io/badge/binary-3.6%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
@@ -83,6 +83,7 @@ ntkg ingest-md <dir>   # 2-level Markdown/Obsidian outlines with byte-range poin
 ntkg import-okf | export-okf # interoperate with Open Knowledge Format (OKF v0.3) bundles
 ntkg import-ttl | export-ttl # interoperate with zero-dependency RDF-Turtle (text/turtle)
 ntkg stage | export-html     # buffer session notes or export a zero-server offline HTML explorer
+ntkg prompt-prefix | prompt-delta | doctor # byte-stable prompt-cache prefix/delta or DB health check
 ntkg init-hooks | embed # print Claude/Cursor/Codex hook config or populate local embeddings
 ntkg bench | eval      # 10K/100K latency benchmark, 20-case eval, or --golden <cases.jsonl>
 ntkg mcp | manifest    # serve 18 tools over stdio JSON-RPC 2.0 or print canonical schema
@@ -98,7 +99,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 217 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, 1-bit BQ + `i8` graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 219 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, 1-bit BQ + `i8` graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 

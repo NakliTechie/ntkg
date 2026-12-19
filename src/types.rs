@@ -541,6 +541,43 @@ pub struct ExtractIngestReport {
     pub rejected_drafts: Vec<String>,
 }
 
+/// Deterministic, byte-stable base snapshot formatted for LLM prompt caching (`ntkg prompt-prefix`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptPrefix {
+    pub sha256: String,
+    pub as_of: String,
+    pub known_as_of: String,
+    pub fact_count: usize,
+    pub text: String,
+}
+
+/// Append-only delta block (`<ntkg_delta>`) formatted to sit after a cached `PromptPrefix`
+/// without invalidating the base prefix (`ntkg prompt-delta`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PromptDelta {
+    pub since: String,
+    pub until: String,
+    pub added_count: usize,
+    pub retired_count: usize,
+    pub text: String,
+}
+
+/// Local database health and citation-integrity report returned by `Ntkg::doctor`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub integrity: String,
+    pub schema_version: i64,
+    pub items_count: usize,
+    pub fts_count: usize,
+    pub fts_in_sync: bool,
+    pub null_bq_before: usize,
+    pub bq_backfilled: usize,
+    pub orphan_embeddings: usize,
+    pub invalid_byte_ranges: usize,
+    pub warnings: Vec<String>,
+}
+
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.
 /// Implement this trait to plug in a local embedder (e.g. EmbeddingGemma) or remote endpoint
 /// without adding ML dependencies to `ntkg`'s deterministic core.

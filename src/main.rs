@@ -344,11 +344,32 @@ enum Cmd {
     ExportHtml {
         #[arg(long, default_value = "ntkg-explorer.html")] file: String,
     },
+    /// Export a byte-stable `<ntkg_base>` snapshot + SHA-256 for LLM prompt caching.
+    PromptPrefix {
+        #[arg(long)] as_of: String,
+        #[arg(long)] known_as_of: Option<String>,
+        #[arg(long = "scope")] scopes: Vec<String>,
+        #[arg(long)] category: Option<String>,
+        #[arg(long)] text_only: bool,
+    },
+    /// Export an append-only `<ntkg_delta>` block since a cached prompt prefix checkpoint.
+    PromptDelta {
+        #[arg(long)] since: String,
+        #[arg(long)] until: String,
+        #[arg(long = "scope")] scopes: Vec<String>,
+        #[arg(long)] category: Option<String>,
+        #[arg(long)] text_only: bool,
+    },
+    /// Run local database health, FTS5 parity, BQ backfill, and `byte:` citation checks.
+    Doctor {
+        /// Automatically backfill NULL BQ blobs and prune orphan embedding rows.
+        #[arg(long)] fix: bool,
+    },
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp {
-        /// Optional server-bound team scope enforced on retrieval/listing calls.
+        /// Optional server-bound team scope enforced on retrieval, listing, and mutation calls.
         #[arg(long)] lock_team: Option<String>,
-        /// Optional server-bound user scope enforced on retrieval/listing calls.
+        /// Optional server-bound user scope enforced on retrieval, listing, and mutation calls.
         #[arg(long)] lock_user: Option<String>,
     },
 }
@@ -839,22 +860,18 @@ fn run_mcp(
                         }
                     };
                     let check_item_in_scope = |store: &Ntkg, item_id: &str| -> Result<()> {
-                        let detail = store.get(item_id).map_err(|_| {
+                        let not_found = || {
                             ntkg::NtkgError::new(
                                 ntkg::ErrorCode::NotFound,
                                 "fact not found in locked scopes",
                                 "Operate only on facts within the server-locked scopes.",
                             )
-                        })?;
+                        };
+                        let detail = store.get(item_id).map_err(|_| not_found())?;
                         if allowed.iter().any(|a| a == &detail.item.scope) {
                             Ok(())
                         } else {
-                            Err(ntkg::NtkgError::new(
-                                ntkg::ErrorCode::InvalidScope,
-                                format!("fact \"{item_id}\" is outside this MCP server's locked scopes"),
-                                "Operate only on facts within the server-locked scopes.",
-                            )
-                            .into())
+                            Err(not_found().into())
                         }
                     };
 
@@ -1011,7 +1028,7 @@ fn run_mcp(
                                 .and_then(|()| check_item_in_scope(&store, to_id))
                                 .and_then(|()| store.dispatch_tool(name, &args))
                         }
-                        "ntkg_stats" | "ntkg_source" | "ntkg_category_rule" => Err(
+                        "ntkg_stats" | "ntkg_source" => Err(
                             ntkg::NtkgError::new(
                                 ntkg::ErrorCode::InvalidScope,
                                 format!("tool \"{name}\" is disabled when MCP server scope locks are active"),
@@ -1638,6 +1655,48 @@ fn run(cli: Cli) -> Result<()> {
             if file != "-" {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             }
+        }
+        Cmd::PromptPrefix {
+            as_of,
+            known_as_of,
+            scopes,
+            category,
+            text_only,
+        } => {
+            let pref = store.export_prompt_prefix(
+                &scopes,
+                &as_of,
+                known_as_of.as_deref(),
+                category.as_deref(),
+            )?;
+            if text_only {
+                println!("{}", pref.text);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&pref)?);
+            }
+        }
+        Cmd::PromptDelta {
+            since,
+            until,
+            scopes,
+            category,
+            text_only,
+        } => {
+            let delta = store.export_prompt_delta(
+                &scopes,
+                &since,
+                &until,
+                category.as_deref(),
+            )?;
+            if text_only {
+                println!("{}", delta.text);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&delta)?);
+            }
+        }
+        Cmd::Doctor { fix } => {
+            let rep = store.doctor(fix)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Mcp {
             lock_team,

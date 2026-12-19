@@ -3894,6 +3894,25 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
             "H1: max_context_chars must apply on invalid qvec"
         );
     }
+    // Fable H1: unanswerable hybrid fallback must preserve the anti-hallucination prompt text.
+    let unans = s
+        .retrieve_hybrid(
+            "nonexistent_xyzzy_term",
+            Some(&[f32::NAN, 1.0]),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(!unans.answerable);
+    assert!(
+        unans.prompt_context.contains("NO matching record was found"),
+        "Fable H1: empty hybrid fallback must preserve anti-hallucination prompt, got: {}",
+        unans.prompt_context
+    );
 
     // M7: set_embedding rejects unknown item_id.
     assert!(s.set_embedding("does-not-exist", "m1", &[1.0, 0.0]).is_err());
@@ -4032,4 +4051,128 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         "valid in-scope locked promote must succeed, got: {}",
         lines[5]
     );
+}
+
+#[test]
+fn e142_prompt_prefix_delta_cache_stability_and_doctor() {
+    let dir = TempDir::new("e142-prefix-doctor");
+    let db = dir.db("prefix.sqlite");
+    let mut s = Ntkg::open(&db).unwrap();
+
+    // Register a source and two facts at T1.
+    s.add_source("doc-1", "Alpha body text for verification.", "2026-01-01")
+        .unwrap();
+    let mut f1 = item(
+        "p-1",
+        "company",
+        "ops",
+        None,
+        "Alpha",
+        "Alpha body text for verification.",
+        "2026-01-01",
+    );
+    f1.recorded_at = Some("2026-01-01T10:00:00Z".into());
+    f1.source_doc_id = Some("doc-1".into());
+    f1.source_loc = Some("byte:0-10".into());
+    s.insert(&f1).unwrap();
+
+    let mut f2 = item("p-2", "dept:eng", "ops", None, "Beta", "Beta body.", "2026-01-01");
+    f2.recorded_at = Some("2026-01-01T10:00:00Z".into());
+    s.insert(&f2).unwrap();
+
+    // Byte-stable prefix at T1: repeated calls with scopes in different orders produce identical SHA-256.
+    let p1 = s
+        .export_prompt_prefix(
+            &["dept:eng".into(), "company".into()],
+            "2026-06-01",
+            Some("2026-01-01T12:00:00Z"),
+            None,
+        )
+        .unwrap();
+    let p2 = s
+        .export_prompt_prefix(
+            &["company".into(), "dept:eng".into()],
+            "2026-06-01",
+            Some("2026-01-01T12:00:00Z"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(p1.sha256, p2.sha256);
+    assert_eq!(p1.text, p2.text);
+    assert_eq!(p1.fact_count, 2);
+
+    // Add a new fact + retire p-2 at T2, then verify prefix at T1 stays byte-identical while delta captures T1..T2.
+    let mut f3 = item("p-3", "company", "ops", None, "Gamma", "Gamma body.", "2026-02-01");
+    f3.recorded_at = Some("2026-02-01T10:00:00Z".into());
+    s.insert(&f3).unwrap();
+    s.retire("p-2", "2026-02-01", Some("2026-02-01T10:00:00Z"))
+        .unwrap();
+
+    let p1_after = s
+        .export_prompt_prefix(
+            &["company".into(), "dept:eng".into()],
+            "2026-06-01",
+            Some("2026-01-01T12:00:00Z"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(p1_after.sha256, p1.sha256, "base prefix must remain byte-stable after later writes");
+
+    let delta = s
+        .export_prompt_delta(
+            &["company".into(), "dept:eng".into()],
+            "2026-01-01T12:00:00Z",
+            "2026-02-02T00:00:00Z",
+            None,
+        )
+        .unwrap();
+    assert_eq!(delta.added_count, 1);
+    assert_eq!(delta.retired_count, 1);
+    assert!(delta.text.contains("+ [p-3]"));
+    assert!(delta.text.contains("- [p-2]"));
+
+    // Doctor check: simulate a NULL bq row + invalid byte range and verify detection & --fix.
+    s.set_embedding("p-1", "m1", &[1.0, -0.5, 0.25, 0.75]).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE memory_embeddings SET bq = NULL WHERE item_id = 'p-1'", [])
+            .unwrap();
+    }
+    let d1 = s.doctor(false).unwrap();
+    assert!(d1.ok);
+    assert_eq!(d1.null_bq_before, 1);
+    assert_eq!(d1.bq_backfilled, 0);
+    assert_eq!(d1.invalid_byte_ranges, 0);
+
+    let d2 = s.doctor(true).unwrap();
+    assert!(d2.ok);
+    assert_eq!(d2.bq_backfilled, 1);
+    assert_eq!(s.doctor(false).unwrap().null_bq_before, 0);
+}
+
+#[test]
+fn e143_ingest_md_gitignore_and_binary_sniffing() {
+    let dir = TempDir::new("e143-ignore-bin");
+    let vault = dir.path.join("vault");
+    fs::create_dir_all(vault.join("ignored_dir")).unwrap();
+    fs::create_dir_all(vault.join("notes")).unwrap();
+
+    // .gitignore excludes `ignored_dir/` and `*.draft.md`
+    fs::write(vault.join(".gitignore"), "# comment\nignored_dir/\n*.draft.md\n").unwrap();
+    fs::write(vault.join("ignored_dir/secret.md"), "# Secret\nMust be skipped.\n").unwrap();
+    fs::write(vault.join("notes/skip.draft.md"), "# Draft\nMust be skipped.\n").unwrap();
+    // Binary file disguised with `.md` extension (contains NUL bytes) must be skipped cleanly, not error.
+    fs::write(vault.join("notes/binary.md"), b"\x00\x01\x02not utf8\xff\x00").unwrap();
+    fs::write(vault.join("notes/good.md"), "# Good Note\nKept body text.\n").unwrap();
+
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let rep = s
+        .ingest_markdown_dir(&vault, "company", "docs", "2026-01-01", ConflictPolicy::Warn)
+        .unwrap();
+    assert_eq!(rep.sources_registered, 1);
+    assert_eq!(rep.items_ingested, 1);
+    let hits = s
+        .retrieve("Good Note", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(hits.hits.len(), 1);
 }

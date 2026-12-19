@@ -76,7 +76,82 @@ struct Section {
     is_root: bool,
 }
 
-fn collect_md_files(cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+#[derive(Default)]
+struct IgnoreRules {
+    patterns: Vec<String>,
+}
+
+impl IgnoreRules {
+    fn load(root: &Path) -> Self {
+        let mut patterns = Vec::new();
+        for fname in [".gitignore", ".ntkgignore"] {
+            if let Ok(raw) = fs::read_to_string(root.join(fname)) {
+                for line in raw.lines() {
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
+                        continue;
+                    }
+                    patterns.push(t.to_string());
+                }
+            }
+        }
+        Self { patterns }
+    }
+
+    fn is_ignored(&self, rel: &str, name: &str, is_dir: bool) -> bool {
+        for raw in &self.patterns {
+            let dir_only = raw.ends_with('/');
+            if dir_only && !is_dir {
+                continue;
+            }
+            let pat = raw.trim_end_matches('/').trim_start_matches('/');
+            if pat.is_empty() {
+                continue;
+            }
+            let target = if pat.contains('/') { rel } else { name };
+            if glob_match(pat, target) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn glob_match(pat: &str, text: &str) -> bool {
+    if pat == text {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix('*') {
+        if !suffix.contains('*') {
+            return text.ends_with(suffix);
+        }
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        if !prefix.contains('*') {
+            return text.starts_with(prefix);
+        }
+    }
+    if let Some((pre, suf)) = pat.split_once('*') {
+        if !suf.contains('*') {
+            return text.len() >= pre.len() + suf.len()
+                && text.starts_with(pre)
+                && text.ends_with(suf);
+        }
+    }
+    false
+}
+
+fn collect_md_files(root: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let rules = IgnoreRules::load(root);
+    collect_md_files_inner(root, root, &rules, out)
+}
+
+fn collect_md_files_inner(
+    root: &Path,
+    cur: &Path,
+    rules: &IgnoreRules,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(cur)
         .with_context(|| format!("read_dir {}", cur.display()))?
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -85,11 +160,21 @@ fn collect_md_files(cur: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         let p = entry.path();
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(&p)
+            .to_string_lossy()
+            .replace('\\', "/");
         if p.is_dir() {
-            if !name_s.starts_with('.') && !SKIP_DIRS.contains(&name_s.as_ref()) {
-                collect_md_files(&p, out)?;
+            if !name_s.starts_with('.')
+                && !SKIP_DIRS.contains(&name_s.as_ref())
+                && !rules.is_ignored(&rel, &name_s, true)
+            {
+                collect_md_files_inner(root, &p, rules, out)?;
             }
-        } else if p.extension().and_then(|e| e.to_str()) == Some("md") {
+        } else if p.extension().and_then(|e| e.to_str()) == Some("md")
+            && !rules.is_ignored(&rel, &name_s, false)
+        {
             out.push(p);
         }
     }
@@ -178,7 +263,15 @@ fn extract_wikilinks(text: &str) -> Vec<String> {
 }
 
 fn parse_markdown_file(root: &Path, path: &Path) -> Result<Option<ParsedFile>> {
-    let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let raw_bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    // Ripgrep-style binary sniffing: skip files with NUL bytes in the first 8 KiB or invalid UTF-8.
+    let sniff_len = raw_bytes.len().min(8192);
+    if raw_bytes[..sniff_len].contains(&0u8) {
+        return Ok(None);
+    }
+    let Ok(content) = String::from_utf8(raw_bytes) else {
+        return Ok(None);
+    };
     if content.trim().is_empty() {
         return Ok(None);
     }
