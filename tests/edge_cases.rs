@@ -2408,7 +2408,9 @@ fn e119_approve_with_edits_links_draft_and_replaces_old_fact() {
     // Draft is no longer counted as pending in stats or pending queries.
     assert_eq!(s.stats().unwrap().pending_items, 0);
     let draft_after = s.get("draft-1").unwrap().item;
-    assert_eq!(draft_after.status, ntkg::FactStatus::Active);
+    assert_eq!(draft_after.status, ntkg::FactStatus::Pending);
+    assert!(s.approve("draft-1", ConflictPolicy::Warn, None).is_err());
+    assert!(s.reject("draft-1").is_err());
     assert_eq!(draft_after.retired_by.as_deref(), Some("hr-lead"));
 
     // Lineage from new-1 walks back to both draft-1 and old-1 without needing subject_key
@@ -3869,6 +3871,7 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
     ))
     .unwrap();
     let opts = ntkg::RetrieveOptions {
+        require_single_item_coverage: false,
         detail: ntkg::DetailLevel::Summary,
         track_access: true,
         boost_salience: false,
@@ -3938,7 +3941,7 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         ntkg::SourceTrust::ExternalExtract,
     )
     .unwrap();
-    s.reject("h5-rej").unwrap();
+    s.reject_at("h5-rej", None, "2026-01-02").unwrap();
     let unembedded: Vec<String> = s
         .list_unembedded_active("m1")
         .unwrap()
@@ -4175,4 +4178,230 @@ fn e143_ingest_md_gitignore_and_binary_sniffing() {
         .retrieve("Good Note", CallerContext::default(), "2026-06-01", 5)
         .unwrap();
     assert_eq!(hits.hits.len(), 1);
+}
+
+#[test]
+fn pending_edits_and_approval_are_atomic_and_keep_identity() {
+    use ntkg::{FactStatus, ItemEdits, SourceTrust};
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut draft = item("draft", "company", "hr", None, "Budget", "typo", "2026-01-01");
+    s.insert_with_governance(
+        &draft,
+        ConflictPolicy::Warn,
+        None,
+        FactStatus::Pending,
+        SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    draft.id = "external".into();
+    draft.scope = "team:other".into();
+    s.insert(&draft).unwrap();
+    draft.id = "old".into();
+    draft.scope = "company".into();
+    draft.subject_key = Some("budget".into());
+    draft.body = "original".into();
+    draft.recorded_at = Some("2026-01-05".into());
+    s.insert(&draft).unwrap();
+    let edits = ItemEdits {
+        subject_key: Some(draft.subject_key),
+        body: Some("proposal".into()),
+        ..Default::default()
+    };
+    let pending = s.update_pending("draft", &edits, "author").unwrap();
+    assert_eq!(pending.updated_by, "author");
+    assert_eq!(pending.status, FactStatus::Pending);
+    let edits = ItemEdits {
+        body: Some("corrected".into()),
+        effective_from: Some("2026-02-01".into()),
+        ..Default::default()
+    };
+    for (target, policy) in [
+        (Some("old"), ConflictPolicy::Warn),
+        (None, ConflictPolicy::AutoSupersede),
+    ] {
+        assert!(s
+            .approve_in_place(
+                "draft",
+                &edits,
+                target,
+                policy,
+                Some("reviewer"),
+                Some("2026-01-04")
+            )
+            .is_err());
+        assert!(s.get("old").unwrap().item.retired_at.is_none());
+    }
+    for target in [Some("external"), None] {
+        assert!(s
+            .approve_in_place(
+                "draft",
+                &edits,
+                target,
+                ConflictPolicy::Reject,
+                Some("reviewer"),
+                Some("2026-01-10")
+            )
+            .is_err());
+        assert_eq!(s.get("draft").unwrap().item.body, "proposal");
+        assert!(s.get("external").unwrap().item.retired_at.is_none());
+    }
+    let result = s
+        .approve_in_place(
+            "draft",
+            &edits,
+            Some("old"),
+            ConflictPolicy::Reject,
+            Some("reviewer"),
+            Some("2026-01-10"),
+        )
+        .unwrap();
+    assert_eq!(result.id, "draft");
+    assert_eq!(result.superseded_ids, ["old"]);
+    assert!(s.update_pending("draft", &edits, "author").is_err());
+    let search = |q, date, known| {
+        s.retrieve_bitemporal(q, CallerContext::default(), date, known, 0, 5, None)
+            .unwrap()
+    };
+    assert!(!search("corrected", "2026-01-31", None).answerable);
+    assert!(!search("corrected", "2026-02-01", Some("2026-01-09")).answerable);
+    assert!(search("original", "2026-02-01", Some("2026-01-09")).answerable);
+    assert!(search("corrected", "2026-02-01", Some("2026-01-10")).answerable);
+    for q in ["proposal", "typo", "original"] {
+        assert!(!search(q, "2026-02-01", None).answerable);
+    }
+    assert_eq!(s.query(&Default::default()).unwrap().total, 0);
+    let scopes = ["company".to_string()];
+    let filter = ntkg::ItemFilter {
+        scopes: &scopes,
+        valid_as_of: Some("2026-02-01"),
+        ..Default::default()
+    };
+    for (known, id) in [("2026-01-09", "old"), ("2026-01-10", "draft")] {
+        let rows = s.query_known_at(&filter, known).unwrap();
+        assert_eq!(rows.total, 1);
+        assert_eq!(rows.items[0].id, id);
+    }
+    let diff = s.diff("2026-01-10", "2026-01-10").unwrap();
+    assert_eq!((diff.total_added, diff.total_retired), (1, 1));
+}
+
+#[test]
+fn rejection_timestamp_is_validated_and_preserved() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let draft = item("draft", "company", "hr", None, "Budget", "typo", "2026-01-01");
+    s.insert_with_governance(
+        &draft,
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    assert!(s.reject_at("draft", None, "2025-12-31").is_err());
+    let ts = "2026-01-02T12:34:56Z";
+    s.dispatch_tool(
+        "ntkg_reject",
+        &json!({"id":"draft","decided_by":"reviewer","rejected_at":ts}),
+    )
+    .unwrap();
+    let item = s.get("draft").unwrap().item;
+    assert_eq!(item.retired_recorded_at.as_deref(), Some(ts));
+    assert_eq!(item.decided_by.as_deref(), Some("reviewer"));
+    assert!(s.reject("draft").is_err());
+    let diff = s.diff("2026-01-01", ts).unwrap();
+    assert_eq!((diff.total_added, diff.total_retired), (0, 0));
+    assert!(s.retire("draft", "2026-02-01", None).is_err());
+    assert_eq!(
+        s.get("draft").unwrap().item.retired_recorded_at.as_deref(),
+        Some(ts)
+    );
+}
+
+#[test]
+fn single_item_coverage_applies_after_fusion_before_summary() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let date = "2026-01-01";
+    let q = "How many days of annual leave do we get?";
+    for (id, body) in [("a", "annual commission"), ("b", "sick leave")] {
+        s.insert(&item(id, "company", "hr", None, "Rules", body, date))
+            .unwrap();
+        s.set_embedding(id, "m", &[1.0, 0.0]).unwrap();
+    }
+    assert!(
+        s.retrieve(q, CallerContext::default(), date, 5)
+            .unwrap()
+            .answerable
+    );
+    for name in ["ntkg_retrieve", "ntkg_check_answerable"] {
+        let r = s
+            .dispatch_tool(
+                name,
+                &json!({"query":q,"as_of":date,"require_single_item_coverage":true}),
+            )
+            .unwrap();
+        assert_eq!(r["answerable"], false);
+    }
+    let opts = ntkg::RetrieveOptions {
+        require_single_item_coverage: true,
+        detail: ntkg::DetailLevel::Summary,
+        ..Default::default()
+    };
+    let retrieve = || {
+        s.retrieve_hybrid(
+            q,
+            Some(&[1.0, 0.0]),
+            CallerContext::default(),
+            date,
+            None,
+            2,
+            5,
+            opts,
+        )
+        .unwrap()
+    };
+    let r = retrieve();
+    assert!(!r.answerable && r.hits.is_empty() && r.related.is_empty());
+    assert!(r.prompt_context.contains("Do not invent"));
+    s.insert(&item("c", "company", "hr", None, "Rules", "annual leave", date))
+        .unwrap();
+    assert!(retrieve().answerable);
+    assert!(
+        s.check_answerable_with_options("annual leaves", CallerContext::default(), date, None, opts)
+            .unwrap()
+            .answerable
+    );
+}
+
+#[test]
+fn implicit_in_place_approval_does_not_backdate_corrected_text() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let draft = item("draft", "company", "hr", None, "Budget", "typo", "2000-01-01");
+    s.insert_with_governance(
+        &draft,
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    let edits = ntkg::ItemEdits {
+        body: Some("corrected".into()),
+        ..Default::default()
+    };
+    s.approve_in_place("draft", &edits, None, ConflictPolicy::Warn, None, None)
+        .unwrap();
+    assert!(s.get("draft").unwrap().item.approved_at.is_some());
+    assert!(
+        !s.retrieve_bitemporal(
+            "corrected",
+            CallerContext::default(),
+            "2000-02-01",
+            Some("2000-01-02"),
+            0,
+            3,
+            None
+        )
+        .unwrap()
+        .answerable
+    );
 }

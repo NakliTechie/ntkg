@@ -123,6 +123,7 @@ pub fn manifest() -> Value {
                     "type": "object",
                     "required": ["id"],
                     "properties": {
+                        "rejected_at": { "type": "string", "description": "Rejection date or UTC timestamp, defaults to now" },
                         "id": { "type": "string" },
                         "decided_by": { "type": "string", "description": "Optional reviewer who rejected this fact" }
                     }
@@ -256,6 +257,7 @@ pub fn manifest() -> Value {
                     "type": "object",
                     "required": ["query", "as_of"],
                     "properties": {
+                        "require_single_item_coverage": { "type": "boolean", "description": "Require one hit to cover more than half the query terms (default false)" },
                         "query": { "type": "string" },
                         "team": { "type": "string" },
                         "user": { "type": "string" },
@@ -280,6 +282,7 @@ pub fn manifest() -> Value {
                     "type": "object",
                     "required": ["query", "as_of"],
                     "properties": {
+                        "require_single_item_coverage": { "type": "boolean", "description": "Require one hit to cover more than half the query terms (default false)" },
                         "query": { "type": "string" },
                         "team": { "type": "string" },
                         "user": { "type": "string" },

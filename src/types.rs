@@ -341,6 +341,8 @@ pub enum DetailLevel {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RetrieveOptions {
+    /// Require one returned fact to match a strict majority of distinct, non-stop query words.
+    pub require_single_item_coverage: bool,
     pub detail: DetailLevel,
     pub track_access: bool,
     pub boost_salience: bool,

@@ -160,6 +160,7 @@ enum Cmd {
     },
     /// Reject a pending fact while preserving an audit trail.
     Reject {
+        #[arg(long)] rejected_at: Option<String>,
         #[arg(long)] id: String,
         #[arg(long)] decided_by: Option<String>,
     },
@@ -235,12 +236,14 @@ enum Cmd {
         #[arg(long, default_value_t = 5)] limit: usize,
         #[arg(long, value_enum, default_value_t = DetailArg::Full)] detail: DetailArg,
         #[arg(long)] track_access: bool,
+        #[arg(long)] require_single_item_coverage: bool,
         #[arg(long)] boost_salience: bool,
         #[arg(long)] max_context_chars: Option<usize>,
         #[arg(long)] context_only: bool,
     },
     /// LLM-free answerability check.
     CheckAnswerable {
+        #[arg(long)] require_single_item_coverage: bool,
         query: String,
         #[arg(long)] team: Option<String>,
         #[arg(long)] user: Option<String>,
@@ -1298,8 +1301,11 @@ fn run(cli: Cli) -> Result<()> {
             )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
-        Cmd::Reject { id, decided_by } => {
-            let out = store.reject_by(&id, decided_by.as_deref())?;
+        Cmd::Reject { id, decided_by, rejected_at } => {
+            let out = match rejected_at {
+                Some(ts) => store.reject_at(&id, decided_by.as_deref(), &ts)?,
+                None => store.reject_by(&id, decided_by.as_deref())?,
+            };
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Promote {
@@ -1411,6 +1417,7 @@ fn run(cli: Cli) -> Result<()> {
             limit,
             detail,
             track_access,
+            require_single_item_coverage,
             boost_salience,
             max_context_chars,
             context_only,
@@ -1431,6 +1438,7 @@ fn run(cli: Cli) -> Result<()> {
                 RetrieveOptions {
                     detail: detail.into(),
                     track_access,
+                    require_single_item_coverage,
                     boost_salience,
                     max_context_chars,
                 },
@@ -1442,6 +1450,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::CheckAnswerable {
+            require_single_item_coverage,
             query,
             team,
             user,
@@ -1450,7 +1459,7 @@ fn run(cli: Cli) -> Result<()> {
             as_of,
             known_as_of,
         } => {
-            let rep = store.check_answerable(
+            let rep = store.check_answerable_with_options(
                 &query,
                 CallerContext {
                     team: team.as_deref(),
@@ -1460,6 +1469,7 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 &as_of,
                 known_as_of.as_deref(),
+                RetrieveOptions { require_single_item_coverage, ..Default::default() },
             )?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
