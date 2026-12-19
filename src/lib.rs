@@ -601,16 +601,17 @@ impl Ntkg {
             }
         }
 
-        let embeddings_deleted = tx.execute(
+        let orig_emb_deleted = tx.execute(
             "DELETE FROM memory_embeddings
               WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
             params![sc],
         )?;
-        let _ = tx.execute(
+        let graph_emb_deleted = tx.execute(
             "DELETE FROM memory_graph_embeddings
               WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
             params![sc],
         )?;
+        let embeddings_deleted = orig_emb_deleted + graph_emb_deleted;
         let edges_deleted = tx.execute(
             "DELETE FROM memory_edges
               WHERE from_id IN (SELECT id FROM memory_items WHERE scope = ?1)
@@ -942,13 +943,77 @@ impl Ntkg {
         }
 
         // 3) Revert edges and aliases recorded or retired after `target_known`.
-        // 3a) Retire edges added after `target_known` (before cloning reactivated edges at `rev_rec`).
-        tx.execute(
-            "UPDATE memory_edges
-                SET retired_at = ?1, retired_recorded_at = ?2
-              WHERE recorded_at > ?3 AND retired_at IS NULL",
-            params![rev_at, rev_rec, target_known],
-        )?;
+        // Collect desired active edges at `target_known` mapped onto the post-revert active IDs
+        // (covering both newly reactivated items and already-existing `-revert-` clones so repeated
+        // `revert_to` calls are strictly idempotent for edges as well as items).
+        let target_old_ids: HashSet<String> = target_items.iter().map(|i| i.id.clone()).collect();
+        let mut desired_edges: Vec<(String, String, MemoryEdge)> = Vec::new();
+        {
+            let mut estmt = tx.prepare(
+                "SELECT from_id, rel_type, to_id, effective_from, retired_at,
+                        recorded_at, retired_recorded_at, source_doc_id, source_quote, qualifiers
+                   FROM memory_edges
+                  WHERE recorded_at <= ?1
+                    AND (retired_at IS NULL OR COALESCE(retired_recorded_at, retired_at) > ?1)",
+            )?;
+            for row in estmt.query_map(params![target_known], row_to_edge)? {
+                let e = row?;
+                if target_old_ids.contains(&e.from_id) && target_old_ids.contains(&e.to_id) {
+                    let new_from = id_map
+                        .get(&e.from_id)
+                        .cloned()
+                        .unwrap_or_else(|| e.from_id.clone());
+                    let new_to = id_map
+                        .get(&e.to_id)
+                        .cloned()
+                        .unwrap_or_else(|| e.to_id.clone());
+                    desired_edges.push((new_from, new_to, e));
+                }
+            }
+        }
+        let desired_edge_keys: HashSet<(String, String, String, String)> = desired_edges
+            .iter()
+            .map(|(nf, nt, e)| {
+                (
+                    nf.clone(),
+                    e.rel_type.clone(),
+                    nt.clone(),
+                    e.effective_from.clone(),
+                )
+            })
+            .collect();
+
+        // 3a) Retire edges added after `target_known` unless they already satisfy a desired restored edge.
+        let mut post_edges: Vec<(String, String, String, String)> = Vec::new();
+        {
+            let mut pstmt = tx.prepare(
+                "SELECT from_id, rel_type, to_id, effective_from
+                   FROM memory_edges
+                  WHERE recorded_at > ?1 AND retired_at IS NULL",
+            )?;
+            for row in pstmt.query_map(params![target_known], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let key = row?;
+                if !desired_edge_keys.contains(&key) {
+                    post_edges.push(key);
+                }
+            }
+        }
+        for (ef, er, et, eeff) in post_edges {
+            tx.execute(
+                "UPDATE memory_edges
+                    SET retired_at = ?1, retired_recorded_at = ?2
+                  WHERE from_id = ?3 AND rel_type = ?4 AND to_id = ?5 AND effective_from = ?6
+                    AND retired_at IS NULL",
+                params![rev_at, rev_rec, ef, er, et, eeff],
+            )?;
+        }
         // 3b) Restore edges between unchanged items that were retired after `target_known`.
         tx.execute(
             "UPDATE memory_edges
@@ -960,52 +1025,30 @@ impl Ntkg {
                 AND to_id IN (SELECT id FROM memory_items WHERE status = 'active' AND retired_at IS NULL)",
             params![target_known],
         )?;
-        // 3c) Clone active edges known at `target_known` touching any reactivated item onto the new IDs.
-        if !to_reactivate.is_empty() {
-            let react_old_ids: HashSet<String> =
-                to_reactivate.iter().map(|i| i.id.clone()).collect();
-            let mut edges_to_clone: Vec<MemoryEdge> = Vec::new();
-            {
-                let mut estmt = tx.prepare(
-                    "SELECT from_id, rel_type, to_id, effective_from, retired_at,
-                            recorded_at, retired_recorded_at, source_doc_id, source_quote, qualifiers
-                       FROM memory_edges
-                      WHERE recorded_at <= ?1
-                        AND (retired_at IS NULL OR COALESCE(retired_recorded_at, retired_at) > ?1)",
-                )?;
-                for row in estmt.query_map(params![target_known], row_to_edge)? {
-                    let e = row?;
-                    if react_old_ids.contains(&e.from_id) || react_old_ids.contains(&e.to_id) {
-                        edges_to_clone.push(e);
-                    }
-                }
-            }
-            for e in edges_to_clone {
-                let new_from = id_map.get(&e.from_id).cloned().unwrap_or(e.from_id);
-                let new_to = id_map.get(&e.to_id).cloned().unwrap_or(e.to_id);
-                let quals = e
-                    .qualifiers
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?;
-                tx.execute(
-                    "INSERT INTO memory_edges
-                        (from_id, rel_type, to_id, effective_from, retired_at, recorded_at, retired_recorded_at,
-                         source_doc_id, source_quote, qualifiers)
-                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7, ?8)
-                     ON CONFLICT(from_id, rel_type, to_id, effective_from) DO NOTHING",
-                    params![
-                        new_from,
-                        e.rel_type,
-                        new_to,
-                        e.effective_from,
-                        rev_rec,
-                        e.source_doc_id,
-                        e.source_quote,
-                        quals
-                    ],
-                )?;
-            }
+        // 3c) Ensure every desired historical edge exists and is active on the post-revert IDs.
+        for (new_from, new_to, e) in desired_edges {
+            let quals = e
+                .qualifiers
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            tx.execute(
+                "INSERT INTO memory_edges
+                    (from_id, rel_type, to_id, effective_from, retired_at, recorded_at, retired_recorded_at,
+                     source_doc_id, source_quote, qualifiers)
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7, ?8)
+                 ON CONFLICT(from_id, rel_type, to_id, effective_from) DO NOTHING",
+                params![
+                    new_from,
+                    e.rel_type,
+                    new_to,
+                    e.effective_from,
+                    rev_rec,
+                    e.source_doc_id,
+                    e.source_quote,
+                    quals
+                ],
+            )?;
         }
 
         // 4) Revert aliases added or retired after `target_known`.
@@ -3000,7 +3043,7 @@ impl Ntkg {
             "SELECT COUNT(*) FROM (
                 SELECT scope, category, subject_key
                   FROM memory_items
-                 WHERE subject_key IS NOT NULL AND retired_at IS NULL
+                 WHERE subject_key IS NOT NULL AND status = 'active' AND retired_at IS NULL
                    AND (?1 IS NULL OR scope = ?1)
                  GROUP BY scope, category, subject_key
                 HAVING COUNT(*) > 1
@@ -3012,7 +3055,7 @@ impl Ntkg {
         let mut gstmt = self.conn.prepare(
             "SELECT scope, category, subject_key
                FROM memory_items
-              WHERE subject_key IS NOT NULL AND retired_at IS NULL
+              WHERE subject_key IS NOT NULL AND status = 'active' AND retired_at IS NULL
                 AND (?1 IS NULL OR scope = ?1)
               GROUP BY scope, category, subject_key
              HAVING COUNT(*) > 1
@@ -3694,7 +3737,9 @@ impl Ntkg {
         expanded_aliases.sort();
 
         if fts_terms.is_empty() {
-            return Ok(empty_result(fts_terms, Vec::new(), expanded_aliases, &as_of));
+            let mut er = empty_result(fts_terms, Vec::new(), expanded_aliases, &as_of);
+            er.prompt_context = apply_context_budget(er.prompt_context, opts.max_context_chars);
+            return Ok(er);
         }
 
         let quoted_terms: Vec<String> = fts_terms
@@ -3846,7 +3891,9 @@ impl Ntkg {
         }
 
         if hits.is_empty() {
-            return Ok(empty_result(fts_terms.clone(), raw_terms, expanded_aliases, &as_of));
+            let mut er = empty_result(fts_terms.clone(), raw_terms, expanded_aliases, &as_of);
+            er.prompt_context = apply_context_budget(er.prompt_context, opts.max_context_chars);
+            return Ok(er);
         }
 
         if opts.boost_salience {
@@ -3925,7 +3972,9 @@ impl Ntkg {
             && missing_terms.len() * 2 > check_terms.len()
             && (expanded_aliases.is_empty() || missing_terms.len() >= 2)
         {
-            return Ok(empty_result(fts_terms, missing_terms, expanded_aliases, &as_of));
+            let mut er = empty_result(fts_terms, missing_terms, expanded_aliases, &as_of);
+            er.prompt_context = apply_context_budget(er.prompt_context, opts.max_context_chars);
+            return Ok(er);
         }
 
         let mut related = Vec::new();
@@ -4069,17 +4118,73 @@ impl Ntkg {
             .map(|x| ((x / scale).round().clamp(-127.0, 127.0) as i8) as u8)
             .collect();
         let bq = pack_bq(&unit);
-        self.conn.execute(
-            "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec, bq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![item_id, model, vector.len() as i64, scale as f64, qvec, bq],
-        )?;
-        // Drop any stale graph-propagated vector for this item until `propagate_embeddings` runs again.
-        let _ = self.conn.execute(
-            "DELETE FROM memory_graph_embeddings WHERE item_id = ?1",
-            params![item_id],
-        )?;
-        Ok(())
+        self.conn.execute_batch("SAVEPOINT set_embedding_sp")?;
+        let res = (|| -> Result<()> {
+            let exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM memory_items WHERE id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )?;
+            if exists == 0 {
+                return Err(NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("cannot attach embedding to unknown item \"{item_id}\""),
+                    "Insert the fact into memory_items before calling set_embedding.",
+                )
+                .into());
+            }
+            self.conn.execute(
+                "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec, bq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![item_id, model, vector.len() as i64, scale as f64, qvec, bq],
+            )?;
+            // Drop any stale graph-propagated vector for this item until `propagate_embeddings` runs again.
+            self.conn.execute(
+                "DELETE FROM memory_graph_embeddings WHERE item_id = ?1",
+                params![item_id],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT set_embedding_sp")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO SAVEPOINT set_embedding_sp; RELEASE SAVEPOINT set_embedding_sp");
+                Err(e)
+            }
+        }
+    }
+
+    /// Backfill 1-bit Binary Quantization (`bq`) blobs for any legacy rows where `bq IS NULL`.
+    /// Derives sign bits directly from the stored `i8` quantized vector (`(b as i8) >= 0`).
+    pub fn backfill_bq(&self) -> Result<usize> {
+        let mut updated = 0usize;
+        for tbl in ["memory_embeddings", "memory_graph_embeddings"] {
+            let select_sql = format!("SELECT item_id, vec FROM {tbl} WHERE bq IS NULL");
+            let update_sql = format!("UPDATE {tbl} SET bq = ?1 WHERE item_id = ?2");
+            let mut rows_to_fix: Vec<(String, Vec<u8>)> = Vec::new();
+            {
+                let mut stmt = self.conn.prepare(&select_sql)?;
+                for r in stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })? {
+                    rows_to_fix.push(r?);
+                }
+            }
+            if !rows_to_fix.is_empty() {
+                let mut upd = self.conn.prepare(&update_sql)?;
+                for (id, qvec) in rows_to_fix {
+                    let bq = pack_bq_from_i8(&qvec);
+                    updated += upd.execute(params![bq, id])?;
+                }
+            }
+        }
+        Ok(updated)
     }
 
     /// Return `(id, title, body)` for active items that do not yet have an embedding for `model`.
@@ -4089,7 +4194,7 @@ impl Ntkg {
             "SELECT m.id, m.title, m.body
                FROM memory_items m
                LEFT JOIN memory_embeddings e ON e.item_id = m.id AND e.model = ?1
-              WHERE m.retired_at IS NULL AND e.item_id IS NULL
+              WHERE m.status = 'active' AND m.retired_at IS NULL AND e.item_id IS NULL
               ORDER BY m.seq",
         )?;
         let mut out = Vec::new();
@@ -4112,6 +4217,14 @@ impl Ntkg {
         hops: usize,
     ) -> Result<GraphEmbedReport> {
         let model = sanitize(model, "model")?;
+        if !alpha.is_finite() {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "propagation alpha must be a finite number",
+                "Provide alpha in 0.0..=1.0.",
+            )
+            .into());
+        }
         let alpha = alpha.clamp(0.0, 1.0);
         let hops = hops.clamp(1, MAX_HOPS_CAP);
 
@@ -4238,6 +4351,10 @@ impl Ntkg {
             )?;
             for (id, vec) in &cur {
                 if !incoming.contains_key(id) {
+                    continue;
+                }
+                let norm_sq: f64 = vec.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                if !norm_sq.is_finite() || norm_sq <= 0.0 {
                     continue;
                 }
                 let max_abs = vec
@@ -4467,7 +4584,7 @@ impl Ntkg {
         // 2. Two-stage vector search: bounded top-K 1-bit BQ Hamming coarse scan (`POPCNT`)
         // followed by exact `i8` cosine rescoring + `MemoryItem` hydration on only the top candidates.
         if !qvec.iter().all(|x| x.is_finite()) {
-            return Ok(res);
+            return self.finalize_hybrid_result(res, opts, &as_of_v);
         }
         let q_norm = qvec
             .iter()
@@ -4475,7 +4592,7 @@ impl Ntkg {
             .sum::<f64>()
             .sqrt();
         if !q_norm.is_finite() || q_norm <= 0.0 {
-            return Ok(res);
+            return self.finalize_hybrid_result(res, opts, &as_of_v);
         }
         let q_bq = pack_bq(qvec);
         let allowed_scopes: Vec<String> = serde_json::from_str(&scopes_json)?;
@@ -4512,30 +4629,7 @@ impl Ntkg {
         };
 
         if vec_scored.is_empty() && gvec_scored.is_empty() {
-            if opts.detail == DetailLevel::Summary {
-                for h in &mut res.hits {
-                    h.item.body.clear();
-                    h.item.source_quote = None;
-                }
-                for rh in &mut res.related {
-                    rh.item.body.clear();
-                    rh.item.source_quote = None;
-                }
-                res.prompt_context = apply_context_budget(
-                    format_prompt_context(
-                        &res.hits,
-                        &res.related,
-                        &res.missing_terms,
-                        &as_of_v,
-                        opts.detail,
-                    ),
-                    opts.max_context_chars,
-                );
-            } else if opts.max_context_chars.is_some() {
-                res.prompt_context =
-                    apply_context_budget(res.prompt_context, opts.max_context_chars);
-            }
-            return Ok(res);
+            return self.finalize_hybrid_result(res, opts, &as_of_v);
         }
 
         // 3. 3-way Reciprocal Rank Fusion (RRF, k = 60) across BM25, original vectors, and graph-modified vectors.
@@ -4563,16 +4657,31 @@ impl Ntkg {
                 })
             })
             .collect();
-        fused.sort_by(|a, b| a.bm25.partial_cmp(&b.bm25).unwrap_or(std::cmp::Ordering::Equal));
+        fused.sort_by(|a, b| {
+            a.bm25
+                .partial_cmp(&b.bm25)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.item.id.cmp(&b.item.id))
+        });
         fused.truncate(limit);
 
-        if opts.track_access && !fused.is_empty() {
-            let ids: Vec<&str> = fused.iter().map(|h| h.item.id.as_str()).collect();
-            self.bump_access_counts(&as_of_v, &ids)?;
-        }
+        res.answerable = !fused.is_empty();
+        res.hits = fused;
+        self.finalize_hybrid_result(res, opts, &as_of_v)
+    }
 
+    fn finalize_hybrid_result(
+        &self,
+        mut res: RetrievalResult,
+        opts: RetrieveOptions,
+        as_of_v: &str,
+    ) -> Result<RetrievalResult> {
+        if opts.track_access && !res.hits.is_empty() {
+            let ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
+            self.bump_access_counts(as_of_v, &ids)?;
+        }
         if opts.detail == DetailLevel::Summary {
-            for h in &mut fused {
+            for h in &mut res.hits {
                 h.item.body.clear();
                 h.item.source_quote = None;
             }
@@ -4581,15 +4690,12 @@ impl Ntkg {
                 rh.item.source_quote = None;
             }
         }
-
-        res.answerable = !fused.is_empty();
-        res.hits = fused;
         res.prompt_context = apply_context_budget(
             format_prompt_context(
                 &res.hits,
                 &res.related,
                 &res.missing_terms,
-                &as_of_v,
+                as_of_v,
                 opts.detail,
             ),
             opts.max_context_chars,
@@ -4599,18 +4705,21 @@ impl Ntkg {
 
     /// Update `access_count` and `last_accessed_at` for retrieved items without invalidating
     /// warm `BqTableCache` entries (access counters do not affect BQ visibility or vectors).
+    /// If a host-installed SQLite trigger mutates additional rows (`delta != expected_updates`),
+    /// the cache is left to invalidate on the next query.
     fn bump_access_counts(&self, as_of: &str, item_ids: &[&str]) -> Result<()> {
         let prev_changes = self.conn.total_changes();
+        let mut expected_updates = 0u64;
         let mut upd = self.conn.prepare_cached(
             "UPDATE memory_items
                 SET access_count = access_count + 1, last_accessed_at = ?1
               WHERE id = ?2",
         )?;
         for id in item_ids {
-            upd.execute(params![as_of, id])?;
+            expected_updates += upd.execute(params![as_of, id])? as u64;
         }
         let new_changes = self.conn.total_changes();
-        if new_changes != prev_changes {
+        if new_changes != prev_changes && new_changes.saturating_sub(prev_changes) == expected_updates {
             let mut cache_map = self.bq_cache.borrow_mut();
             for entry in cache_map.values_mut() {
                 if entry.total_changes == prev_changes {
@@ -4778,8 +4887,8 @@ impl Ntkg {
                     let dist = hamming_distance(q_bq, &cache.bq_bytes[off..off + cache.stride]);
                     if heap.len() < rescore_cap {
                         heap.push((dist, m.seq));
-                    } else if let Some(&(worst_dist, _)) = heap.peek() {
-                        if dist < worst_dist {
+                    } else if let Some(&(worst_dist, worst_seq)) = heap.peek() {
+                        if (dist, m.seq) < (worst_dist, worst_seq) {
                             heap.pop();
                             heap.push((dist, m.seq));
                         }
@@ -4867,7 +4976,11 @@ impl Ntkg {
         for chunk in legacy_seqs.chunks(500) {
             score_batch(chunk)?;
         }
-        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.id.cmp(&b.1.id))
+        });
         scored.truncate(limit * 2);
         Ok(scored)
     }
@@ -5531,6 +5644,17 @@ fn pack_bq(vec: &[f32]) -> Vec<u8> {
     out
 }
 
+/// Pack sign bits from stored `i8` quantized embedding bytes (`(b as i8) >= 0` -> 1).
+fn pack_bq_from_i8(qvec: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; qvec.len().div_ceil(8)];
+    for (i, &b) in qvec.iter().enumerate() {
+        if (b as i8) >= 0 {
+            out[i >> 3] |= 1u8 << (i & 7);
+        }
+    }
+    out
+}
+
 /// Fast Hamming distance between two equal-length 1-bit BQ blobs using 64-bit POPCNT chunks.
 #[inline]
 fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
@@ -5576,7 +5700,10 @@ fn apply_context_budget(ctx: String, max_chars: Option<usize>) -> String {
     let Some(cap) = max_chars else {
         return ctx;
     };
-    if cap == 0 || ctx.chars().count() <= cap {
+    if cap == 0 {
+        return String::new();
+    }
+    if ctx.chars().count() <= cap {
         return ctx;
     }
     const SUFFIX: &str = "\n... [truncated to budget]";

@@ -451,6 +451,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
         ("bitcoin ethereum reimbursement", None),
     ];
 
+    let queries = queries.max(1);
     let mut latencies_ms = Vec::with_capacity(queries);
     let mut by_q: Vec<Vec<f64>> = vec![Vec::new(); sample_queries.len()];
     for i in 0..queries {
@@ -485,7 +486,7 @@ fn run_bench(facts: usize, queries: usize) -> Result<()> {
         .map(|(idx, (q, _))| {
             let v = &mut by_q[idx];
             v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let q50 = v[v.len() / 2];
+            let q50 = if v.is_empty() { 0.0 } else { v[v.len() / 2] };
             ((*q).to_string(), json!((q50 * 100.0).round() / 100.0))
         })
         .collect();
@@ -823,6 +824,40 @@ fn run_mcp(
                 }
 
                 let dispatch_res = if let Some(ref allowed) = locked_scopes {
+                    let check_scope_str = |raw: &str| -> Result<()> {
+                        let norm = ntkg::normalize_scope(raw)
+                            .unwrap_or_else(|_| raw.to_string());
+                        if allowed.iter().any(|a| a == &norm) {
+                            Ok(())
+                        } else {
+                            Err(ntkg::NtkgError::new(
+                                ntkg::ErrorCode::InvalidScope,
+                                format!("scope \"{norm}\" is outside this MCP server's locked scopes"),
+                                "Operate only within the server-locked scopes.",
+                            )
+                            .into())
+                        }
+                    };
+                    let check_item_in_scope = |store: &Ntkg, item_id: &str| -> Result<()> {
+                        let detail = store.get(item_id).map_err(|_| {
+                            ntkg::NtkgError::new(
+                                ntkg::ErrorCode::NotFound,
+                                "fact not found in locked scopes",
+                                "Operate only on facts within the server-locked scopes.",
+                            )
+                        })?;
+                        if allowed.iter().any(|a| a == &detail.item.scope) {
+                            Ok(())
+                        } else {
+                            Err(ntkg::NtkgError::new(
+                                ntkg::ErrorCode::InvalidScope,
+                                format!("fact \"{item_id}\" is outside this MCP server's locked scopes"),
+                                "Operate only on facts within the server-locked scopes.",
+                            )
+                            .into())
+                        }
+                    };
+
                     match name {
                         "ntkg_list" => {
                             let scope_arg = args.get("scope").and_then(Value::as_str);
@@ -857,22 +892,41 @@ fn run_mcp(
                                 })
                                 .and_then(|r| Ok(serde_json::to_value(r)?))
                         }
-                        "ntkg_get" => store.dispatch_tool(name, &args).and_then(|val| {
+                        "ntkg_get" => store.dispatch_tool(name, &args).and_then(|mut val| {
                             let sc = val
                                 .get("item")
                                 .and_then(|i| i.get("scope"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             if !allowed.iter().any(|a| a == sc) {
-                                Err(ntkg::NtkgError::new(
+                                return Err(ntkg::NtkgError::new(
                                     ntkg::ErrorCode::NotFound,
                                     "fact not found in locked scopes",
                                     "Query only facts within the server-locked scopes.",
                                 )
-                                .into())
-                            } else {
-                                Ok(val)
+                                .into());
                             }
+                            if let Some(arr) = val
+                                .get_mut("outgoing_edges")
+                                .and_then(Value::as_array_mut)
+                            {
+                                arr.retain(|e| {
+                                    e.get("to_id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|tid| check_item_in_scope(&store, tid).is_ok())
+                                });
+                            }
+                            if let Some(arr) = val
+                                .get_mut("incoming_edges")
+                                .and_then(Value::as_array_mut)
+                            {
+                                arr.retain(|e| {
+                                    e.get("from_id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|fid| check_item_in_scope(&store, fid).is_ok())
+                                });
+                            }
+                            Ok(val)
                         }),
                         "ntkg_history" => store.dispatch_tool(name, &args).map(|mut val| {
                             if let Some(arr) =
@@ -896,7 +950,7 @@ fn run_mcp(
                                         .is_some_and(|sc| allowed.iter().any(|a| a == sc))
                                 });
                                 let n = arr.len();
-                                val["total"] = json!(n);
+                                val["total_groups"] = json!(n);
                             }
                             val
                         }),
@@ -916,6 +970,58 @@ fn run_mcp(
                             val["total_retired"] = json!(nr);
                             val
                         }),
+                        "ntkg_insert" | "ntkg_alias" => {
+                            let req_sc = args.get("scope").and_then(Value::as_str).unwrap_or("");
+                            check_scope_str(req_sc).and_then(|()| store.dispatch_tool(name, &args))
+                        }
+                        "ntkg_promote" => {
+                            let from_id = args.get("from_id").and_then(Value::as_str).unwrap_or("");
+                            let to_scope = args.get("to_scope").and_then(Value::as_str).unwrap_or("");
+                            check_item_in_scope(&store, from_id)
+                                .and_then(|()| check_scope_str(to_scope))
+                                .and_then(|()| store.dispatch_tool(name, &args))
+                        }
+                        "ntkg_supersede" => {
+                            let old_id = args.get("old_id").and_then(Value::as_str).unwrap_or("");
+                            let new_sc = args
+                                .get("new_item")
+                                .and_then(|n| n.get("scope"))
+                                .and_then(Value::as_str)
+                                .or_else(|| args.get("scope").and_then(Value::as_str));
+                            check_item_in_scope(&store, old_id)
+                                .and_then(|()| match new_sc {
+                                    Some(sc) => check_scope_str(sc),
+                                    None => Ok(()),
+                                })
+                                .and_then(|()| store.dispatch_tool(name, &args))
+                        }
+                        "ntkg_retire" | "ntkg_approve" | "ntkg_reject" => {
+                            let item_id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                            check_item_in_scope(&store, item_id)
+                                .and_then(|()| store.dispatch_tool(name, &args))
+                        }
+                        "ntkg_merge" => {
+                            let dup_id = args.get("duplicate_id").and_then(Value::as_str).unwrap_or("");
+                            let can_id = args.get("canonical_id").and_then(Value::as_str).unwrap_or("");
+                            check_item_in_scope(&store, dup_id)
+                                .and_then(|()| check_item_in_scope(&store, can_id))
+                                .and_then(|()| store.dispatch_tool(name, &args))
+                        }
+                        "ntkg_edge" => {
+                            let from_id = args.get("from_id").and_then(Value::as_str).unwrap_or("");
+                            let to_id = args.get("to_id").and_then(Value::as_str).unwrap_or("");
+                            check_item_in_scope(&store, from_id)
+                                .and_then(|()| check_item_in_scope(&store, to_id))
+                                .and_then(|()| store.dispatch_tool(name, &args))
+                        }
+                        "ntkg_stats" | "ntkg_source" | "ntkg_category_rule" => Err(
+                            ntkg::NtkgError::new(
+                                ntkg::ErrorCode::InvalidScope,
+                                format!("tool \"{name}\" is disabled when MCP server scope locks are active"),
+                                "Run without --lock-team/--lock-user for global administrative tools.",
+                            )
+                            .into(),
+                        ),
                         _ => store.dispatch_tool(name, &args),
                     }
                 } else {

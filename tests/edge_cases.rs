@@ -3850,3 +3850,170 @@ fn e140_bq_cache_invalidation_validation_and_non_aligned_dims() {
         .unwrap();
     assert!(r5.hits.is_empty());
 }
+
+#[test]
+fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
+    let dir = TempDir::new("e141-audit");
+    let db = dir.db("audit.sqlite");
+    let mut s = Ntkg::open(&db).unwrap();
+
+    // H1: Invalid (NaN / zero) query vector in retrieve_hybrid must still honor Summary + max_context_chars.
+    s.insert(&item(
+        "h1-doc",
+        "company",
+        "ops",
+        None,
+        "Quantum policy",
+        "Very long secret body text that must be stripped in Summary mode and truncated by budget.",
+        "2026-01-01",
+    ))
+    .unwrap();
+    let opts = ntkg::RetrieveOptions {
+        detail: ntkg::DetailLevel::Summary,
+        track_access: true,
+        boost_salience: false,
+        max_context_chars: Some(40),
+    };
+    for bad_q in [&[f32::NAN, 1.0][..], &[0.0, 0.0][..]] {
+        let res = s
+            .retrieve_hybrid(
+                "Quantum policy",
+                Some(bad_q),
+                CallerContext::default(),
+                "2026-06-01",
+                None,
+                0,
+                5,
+                opts,
+            )
+            .unwrap();
+        assert_eq!(res.hits.len(), 1);
+        assert!(res.hits[0].item.body.is_empty(), "H1: Summary must clear body on invalid qvec");
+        assert!(
+            res.prompt_context.chars().count() <= 40,
+            "H1: max_context_chars must apply on invalid qvec"
+        );
+    }
+
+    // M7: set_embedding rejects unknown item_id.
+    assert!(s.set_embedding("does-not-exist", "m1", &[1.0, 0.0]).is_err());
+
+    // H5: list_unembedded_active excludes pending and rejected facts.
+    let mut pend = item("h5-pend", "company", "ops", None, "Pending", "Pending body.", "2026-01-01");
+    pend.subject_key = Some("k-pend".into());
+    s.insert_with_governance(
+        &pend,
+        ConflictPolicy::Reject,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    let mut rej = item("h5-rej", "company", "ops", None, "Rejected", "Rejected body.", "2026-01-01");
+    rej.subject_key = Some("k-rej".into());
+    s.insert_with_governance(
+        &rej,
+        ConflictPolicy::Reject,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    s.reject("h5-rej").unwrap();
+    let unembedded: Vec<String> = s
+        .list_unembedded_active("m1")
+        .unwrap()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    assert!(unembedded.contains(&"h1-doc".to_string()));
+    assert!(!unembedded.contains(&"h5-pend".to_string()), "H5: pending must not be embedded");
+    assert!(!unembedded.contains(&"h5-rej".to_string()), "H5: rejected must not be embedded");
+
+    // M13: backfill_bq populates NULL bq rows from stored i8 vec.
+    s.set_embedding("h1-doc", "m1", &[1.0, -0.5, 0.25, -0.75]).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE memory_embeddings SET bq = NULL WHERE item_id = 'h1-doc'", [])
+            .unwrap();
+    }
+    assert_eq!(s.backfill_bq().unwrap(), 1);
+    assert_eq!(s.backfill_bq().unwrap(), 0);
+
+    // L2: propagate_embeddings rejects NaN alpha.
+    assert!(s.propagate_embeddings("m1", f32::NAN, 1).is_err());
+
+    // H4: repeated revert_to preserves restored edges.
+    let mut a = item("h4-a", "company", "ops", None, "Node A", "Body A.", "2026-01-01");
+    a.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    let mut b = item("h4-b", "company", "ops", None, "Node B", "Body B.", "2026-01-01");
+    b.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.insert(&a).unwrap();
+    s.insert(&b).unwrap();
+    let mut e = edge("h4-a", "depends_on", "h4-b", "2026-01-01", None);
+    e.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.add_edge(&e).unwrap();
+    s.retire("h4-a", "2026-02-01", Some("2026-02-01T00:00:00Z"))
+        .unwrap();
+    let r1 = s
+        .revert_to("2026-01-15T00:00:00Z", "ops", "2026-03-01", None)
+        .unwrap();
+    assert_eq!(r1.reactivated_ids.len(), 1);
+    let clone_id = r1.reactivated_ids[0].clone();
+    assert_eq!(s.get(&clone_id).unwrap().outgoing_edges.len(), 1);
+    // Second revert to same checkpoint must keep the restored edge active!
+    let r2 = s
+        .revert_to("2026-01-15T00:00:00Z", "ops", "2026-03-02", None)
+        .unwrap();
+    assert!(r2.reactivated_ids.is_empty());
+    assert_eq!(
+        s.get(&clone_id).unwrap().outgoing_edges.len(),
+        1,
+        "H4: repeated revert_to must preserve restored edges"
+    );
+
+    // H2 & H3: locked MCP blocks cross-scope mutations (promote) and filters cross-scope edges in ntkg_get.
+    s.insert(&item("pub-node", "company", "ops", None, "Public", "Public.", "2026-01-01"))
+        .unwrap();
+    s.insert(&item("priv-node", "user:secret", "ops", None, "Secret", "Secret.", "2026-01-01"))
+        .unwrap();
+    s.add_edge(&edge("pub-node", "references", "priv-node", "2026-01-01", None))
+        .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ntkg");
+    let mut child = Command::new(bin)
+        .args(["--db", db.to_str().unwrap(), "mcp", "--lock-team", "eng"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let reqs = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ntkg_get","arguments":{"id":"pub-node"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ntkg_promote","arguments":{"from_id":"priv-node","to_scope":"dept:eng","effective_from":"2026-06-01","updated_by":"attacker"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ntkg_stats","arguments":{}}}),
+        ];
+        for r in reqs {
+            writeln!(stdin, "{r}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+    // H3: ntkg_get on pub-node must hide the edge pointing to user:secret
+    let get_txt = lines[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let get_val: Value = serde_json::from_str(get_txt).unwrap();
+    assert!(
+        get_val["outgoing_edges"].as_array().unwrap().is_empty(),
+        "H3: locked ntkg_get must filter cross-scope outgoing edges"
+    );
+    // H2: ntkg_promote on user:secret must be rejected with isError=true
+    assert_eq!(lines[1]["result"]["isError"], json!(true), "H2: locked promote must fail");
+    // M15: ntkg_stats under scope lock must be rejected with isError=true
+    assert_eq!(lines[2]["result"]["isError"], json!(true), "M15: locked stats must fail");
+}

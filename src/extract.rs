@@ -251,6 +251,12 @@ mod tests {
                         }
                     }
                 }
+                let tot = expected_total.expect("mock server did not receive complete HTTP headers");
+                assert!(
+                    req_buf.len() >= tot,
+                    "mock server received truncated request ({} < {tot} bytes)",
+                    req_buf.len()
+                );
                 let body = r#"{"choices":[{"message":{"content":"```json\n{\"facts\":[{\"title\":\"Leave Policy\",\"body\":\"Staff receive 20 days annual leave.\",\"category\":\"hr\",\"subject_key\":\"pto\",\"source_quote\":\"20 days annual leave\"}]}\n```"}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

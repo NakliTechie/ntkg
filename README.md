@@ -2,13 +2,13 @@
 
 <p align="center">
   <strong>ntkg stores bi-temporal facts, bi-temporal edges, and SHA-256 source documents in one SQLite file, serving a Rust crate, a CLI, and a stdio MCP server.</strong><br/>
-  It builds from source (Rust 1.88+) into one 3.2 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
+  It builds from source (Rust 1.89+) into one 3.6 MB binary on macOS, Linux, and Windows with no server, no account, and no telemetry.
 </p>
 
 <p align="center">
-  <img alt="version 0.10.2" src="https://img.shields.io/badge/release-v0.10.2-0f172a?style=flat-square"/>
+  <img alt="version 0.10.3" src="https://img.shields.io/badge/release-v0.10.3-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
-  <img alt="single binary 3.2 MB" src="https://img.shields.io/badge/binary-3.2%20MB-0f172a?style=flat-square"/>
+  <img alt="single binary 3.6 MB" src="https://img.shields.io/badge/binary-3.6%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
 </p>
 
@@ -35,7 +35,7 @@ ntkg --db office.sqlite insert --id hr-2025 --scope company --category hr --subj
 ntkg --db office.sqlite retrieve "How many PTO days?" --as-of 2026-04-15 --context-only
 ```
 
-It requires no config file, no background daemon, and no API key. To try it with zero files on disk, run `ntkg eval` or `ntkg bench --facts 10000 --queries 200`.
+It requires no config file, no background daemon, and no API key. To try it with zero files on disk, run `ntkg eval` (or `ntkg bench --facts 10000 --queries 200` using a temporary SQLite file).
 
 ## Why
 
@@ -47,7 +47,7 @@ Your agents forget when a policy took effect, overwrite history instead of retir
 
 ![Scoped bi-temporal query latency at 10K and 100K facts showing p50 and p95 before and after external-content FTS5 and two-phase top-K ranking](marketing/benchmark.svg)
 
-*At 100K facts (16 topics, 10% retired, 500 2-hop chains, warm cache on Apple Silicon), query p50 is 3.67 ms, p95 is 16.50 ms, p99 is 17.03 ms, and post-checkpoint DB size is 37.91 MB.*
+*At 100K facts (`v0.4` FTS5 benchmark: 16 topics, 10% retired, 500 2-hop chains, warm cache on Apple Silicon), query p50 is 3.67 ms, p95 is 16.50 ms, p99 is 17.03 ms, and post-checkpoint DB size is 37.91 MB.*
 
 Reproduce with `ntkg bench --facts 10000 --queries 200 && ntkg bench --facts 100000 --queries 200`; raw measurements live in [marketing/bench-results.json](marketing/bench-results.json).
 
@@ -98,7 +98,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 216 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, 1-bit BQ + `i8` graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 217 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, 1-bit BQ + `i8` graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 
