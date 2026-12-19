@@ -3608,3 +3608,245 @@ fn e138_purge_audit_log_and_max_context_chars_budget() {
     assert_eq!(log[0].purged_at, "2026-06-01T12:00:00Z");
     assert_eq!(log[0].items_deleted, 1);
 }
+
+#[test]
+fn e139_bq_two_stage_rescoring_matches_exact_i8_and_handles_null_bq() {
+    let dir = std::env::temp_dir().join(format!(
+        "ntkg_bq_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("bq.sqlite");
+
+    {
+        let s = Ntkg::open(&db).unwrap();
+        // Insert 300 facts (> rescore_cap=200) so Stage-1 BQ selection actually prunes candidates.
+        for i in 0..300 {
+            let id = format!("v-{i:03}");
+            s.insert(&item(&id, "company", "ops", None, &format!("Doc {i}"), "Generic body.", "2026-01-01"))
+                .unwrap();
+            let mut vec = vec![-0.2f32; 64];
+            vec[i % 64] = 1.0;
+            if i == 177 {
+                // Exact target vector matching qvec
+                vec.fill(-0.2);
+                for slot in vec.iter_mut().take(16) {
+                    *slot = 1.0;
+                }
+            }
+            s.set_embedding(&id, "m1", &vec).unwrap();
+        }
+        // Also simulate 205 legacy pre-0.10.2 rows whose `bq` column is NULL (> rescore_cap=200)
+        // to prove legacy rows never displace exact BQ matches AND the best legacy row is still found.
+        for j in 0..205 {
+            let lid = if j == 0 {
+                "legacy-null-bq".to_string()
+            } else {
+                format!("legacy-null-{j:03}")
+            };
+            s.insert(&item(&lid, "company", "ops", None, "Legacy", "Legacy row.", "2026-01-01"))
+                .unwrap();
+            let mut lvec = vec![-0.2f32; 64];
+            if j == 0 {
+                for slot in lvec.iter_mut().take(12) {
+                    *slot = 1.0;
+                }
+            } else {
+                lvec[j % 64] = 1.0;
+            }
+            s.set_embedding(&lid, "m1", &lvec).unwrap();
+        }
+    }
+    // Null out `bq` on all legacy rows directly via SQLite to test fallback path.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE memory_embeddings SET bq = NULL WHERE item_id LIKE 'legacy-null-%'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let s = Ntkg::open(&db).unwrap();
+    let mut qvec = vec![-0.2f32; 64];
+    for slot in qvec.iter_mut().take(16) {
+        *slot = 1.0;
+    }
+    let res = s
+        .retrieve_hybrid(
+            "unrelated query",
+            Some(&qvec),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(res.hits[0].item.id, "v-177");
+    let ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
+    assert!(ids.contains(&"legacy-null-bq"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e140_bq_cache_invalidation_validation_and_non_aligned_dims() {
+    let dir = TempDir::new("e140-bq-cache");
+    let db = dir.db("cache.sqlite");
+    let mut s = Ntkg::open(&db).unwrap();
+
+    // M3: reject NaN, infinite, and all-zero vectors on write.
+    s.insert(&item("f-1", "company", "ops", None, "Fact 1", "Body 1.", "2026-01-01"))
+        .unwrap();
+    assert!(s.set_embedding("f-1", "m1", &[f32::NAN, 1.0]).is_err());
+    assert!(s.set_embedding("f-1", "m1", &[f32::INFINITY, 1.0]).is_err());
+    assert!(s.set_embedding("f-1", "m1", &[0.0, 0.0, 0.0]).is_err());
+
+    // Non-byte-aligned dimensions 7, 9, 63, 65 all pack and rank exact matches #1.
+    for dim in [7usize, 9, 63, 65] {
+        let id = format!("dim-{dim}");
+        s.insert(&item(&id, "company", "ops", None, &id, "Body.", "2026-01-01"))
+            .unwrap();
+        let mut v = vec![-0.3f32; dim];
+        v[0] = 1.0;
+        v[dim - 1] = 1.0;
+        s.set_embedding(&id, "m-dim", &v).unwrap();
+        let res = s
+            .retrieve_hybrid(
+                "zznomatch",
+                Some(&v),
+                CallerContext::default(),
+                "2026-06-01",
+                None,
+                0,
+                3,
+                ntkg::RetrieveOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(res.hits[0].item.id, id, "dim {dim} should rank #1");
+    }
+
+    // NaN / zero query vector fails safe without returning bogus vector hits.
+    let nan_res = s
+        .retrieve_hybrid(
+            "zznomatch",
+            Some(&[f32::NAN; 7]),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            3,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(nan_res.hits.is_empty());
+
+    // Warm cache + track_access=true reuse, then external writer scope change (H1).
+    let mut v16 = vec![-0.2f32; 16];
+    v16[0] = 1.0;
+    v16[1] = 1.0;
+    s.insert(&item("pub-1", "company", "ops", None, "Public", "Public body.", "2026-01-01"))
+        .unwrap();
+    s.set_embedding("pub-1", "m16", &v16).unwrap();
+
+    let tracked_opts = ntkg::RetrieveOptions {
+        track_access: true,
+        ..Default::default()
+    };
+    let r1 = s
+        .retrieve_hybrid(
+            "zznomatch",
+            Some(&v16),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            3,
+            tracked_opts,
+        )
+        .unwrap();
+    assert_eq!(r1.hits[0].item.id, "pub-1");
+
+    // Second tracked query still works cleanly on warm cache.
+    let r2 = s
+        .retrieve_hybrid(
+            "zznomatch",
+            Some(&v16),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            3,
+            tracked_opts,
+        )
+        .unwrap();
+    assert_eq!(r2.hits[0].item.id, "pub-1");
+
+    // External connection re-scopes `pub-1` to `user:alice`; warm open `s` must NOT leak it.
+    {
+        let ext = rusqlite::Connection::open(&db).unwrap();
+        ext.execute(
+            "UPDATE memory_items SET scope = 'user:alice' WHERE id = 'pub-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let r3 = s
+        .retrieve_hybrid(
+            "zznomatch",
+            Some(&v16),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            3,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        r3.hits.iter().all(|h| h.item.id != "pub-1"),
+        "external scope change must hide pub-1 from anonymous caller"
+    );
+
+    // Same-connection purge_scope invalidates warm cache.
+    let r4 = s
+        .retrieve_hybrid(
+            "zznomatch",
+            Some(&v16),
+            CallerContext {
+                user: Some("alice"),
+                ..CallerContext::default()
+            },
+            "2026-06-01",
+            None,
+            0,
+            3,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(r4.hits[0].item.id, "pub-1");
+
+    s.purge_scope("user:alice").unwrap();
+    let r5 = s
+        .retrieve_hybrid(
+            "zznomatch",
+            Some(&v16),
+            CallerContext {
+                user: Some("alice"),
+                ..CallerContext::default()
+            },
+            "2026-06-01",
+            None,
+            0,
+            3,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(r5.hits.is_empty());
+}

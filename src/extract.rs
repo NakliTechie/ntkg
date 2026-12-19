@@ -214,8 +214,43 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                const MAX_REQ_BYTES: usize = 64 * 1024;
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = stream.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&chunk[..n]);
+                    assert!(
+                        req_buf.len() <= MAX_REQ_BYTES,
+                        "mock server request exceeded 64 KiB cap"
+                    );
+                    if expected_total.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                            let cl = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse::<usize>().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .expect("mock server expects Content-Length header");
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                    }
+                    if let Some(tot) = expected_total {
+                        if req_buf.len() >= tot {
+                            break;
+                        }
+                    }
+                }
                 let body = r#"{"choices":[{"message":{"content":"```json\n{\"facts\":[{\"title\":\"Leave Policy\",\"body\":\"Staff receive 20 days annual leave.\",\"category\":\"hr\",\"subject_key\":\"pto\",\"source_quote\":\"20 days annual leave\"}]}\n```"}}]}"#;
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -223,6 +258,7 @@ mod tests {
                     body
                 );
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
             }
         });
 

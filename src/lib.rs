@@ -73,8 +73,30 @@ const ITEM_COLS: &str = "id, scope, category, subject_key, title, body, source_d
     source_quote, source_loc, effective_from, retired_at, recorded_at, retired_recorded_at, \
     replaced_by, updated_by, status, source_trust, retired_by, decided_by, approved_at";
 
+struct BqRowMeta {
+    seq: i64,
+    scope_id: u32,
+    cat_id: u32,
+    effective_from: String,
+    retired_at: Option<String>,
+    eff_recorded_at: String,
+    retired_recorded_at: Option<String>,
+    has_bq: bool,
+}
+
+struct BqTableCache {
+    data_version: i64,
+    total_changes: u64,
+    stride: usize,
+    scopes: HashMap<String, u32>,
+    categories: HashMap<String, u32>,
+    meta: Vec<BqRowMeta>,
+    bq_bytes: Vec<u8>,
+}
+
 pub struct Ntkg {
     conn: Connection,
+    bq_cache: std::cell::RefCell<HashMap<(&'static str, i64), BqTableCache>>,
 }
 
 fn sanitize(text: &str, field: &str) -> Result<String> {
@@ -397,7 +419,10 @@ impl Ntkg {
              PRAGMA temp_store = MEMORY;
              PRAGMA mmap_size = 268435456;",
         )?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            bq_cache: std::cell::RefCell::new(HashMap::new()),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -409,7 +434,10 @@ impl Ntkg {
              PRAGMA cache_size = -32000;
              PRAGMA temp_store = MEMORY;",
         )?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            bq_cache: std::cell::RefCell::new(HashMap::new()),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -417,7 +445,10 @@ impl Ntkg {
     /// Initialize an `Ntkg` store over a host-opened `rusqlite::Connection` (for example with
     /// SQLCipher keys, custom pragmas, or host-managed file permissions).
     pub fn from_connection(conn: Connection) -> Result<Self> {
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            bq_cache: std::cell::RefCell::new(HashMap::new()),
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -861,15 +892,15 @@ impl Ntkg {
                 params![rowid, old.title, old.body, old.category],
             )?;
 
-            // Clone stored embeddings (original + graph-modified) if the original item had them.
+            // Clone stored embeddings (original + graph-modified, including 1-bit BQ) if the original item had them.
             tx.execute(
-                "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec)
-                 SELECT ?1, model, dim, scale, vec FROM memory_embeddings WHERE item_id = ?2",
+                "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec, bq)
+                 SELECT ?1, model, dim, scale, vec, bq FROM memory_embeddings WHERE item_id = ?2",
                 params![new_id, old.id],
             )?;
             tx.execute(
-                "INSERT OR REPLACE INTO memory_graph_embeddings (item_id, model, dim, scale, vec)
-                 SELECT ?1, model, dim, scale, vec FROM memory_graph_embeddings WHERE item_id = ?2",
+                "INSERT OR REPLACE INTO memory_graph_embeddings (item_id, model, dim, scale, vec, bq)
+                 SELECT ?1, model, dim, scale, vec, bq FROM memory_graph_embeddings WHERE item_id = ?2",
                 params![new_id, old.id],
             )?;
 
@@ -1108,7 +1139,8 @@ impl Ntkg {
                 model TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 scale REAL NOT NULL,
-                vec BLOB NOT NULL
+                vec BLOB NOT NULL,
+                bq BLOB
             );
 
             CREATE TABLE IF NOT EXISTS memory_graph_embeddings (
@@ -1116,7 +1148,8 @@ impl Ntkg {
                 model TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 scale REAL NOT NULL,
-                vec BLOB NOT NULL
+                vec BLOB NOT NULL,
+                bq BLOB
             );
 
             CREATE TABLE IF NOT EXISTS memory_category_rules (
@@ -1219,6 +1252,21 @@ impl Ntkg {
         if !cols.contains("approved_at") {
             self.conn
                 .execute("ALTER TABLE memory_items ADD COLUMN approved_at TEXT", [])?;
+        }
+
+        // Additive 1-bit Binary Quantization (`bq`) column for existing embedding tables.
+        for tbl in ["memory_embeddings", "memory_graph_embeddings"] {
+            let mut has_bq = false;
+            let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+                if row? == "bq" {
+                    has_bq = true;
+                }
+            }
+            if !has_bq {
+                self.conn
+                    .execute(&format!("ALTER TABLE {tbl} ADD COLUMN bq BLOB"), [])?;
+            }
         }
 
         // Additive migration for bi-temporal columns on memory_aliases.
@@ -3945,15 +3993,9 @@ impl Ntkg {
             }
         }
 
-        if opts.track_access {
-            let mut upd = self.conn.prepare_cached(
-                "UPDATE memory_items
-                    SET access_count = access_count + 1, last_accessed_at = ?1
-                  WHERE id = ?2",
-            )?;
-            for h in &hits {
-                upd.execute(params![as_of, &h.item.id])?;
-            }
+        if opts.track_access && !hits.is_empty() {
+            let ids: Vec<&str> = hits.iter().map(|h| h.item.id.as_str()).collect();
+            self.bump_access_counts(&as_of, &ids)?;
         }
 
         if opts.detail == DetailLevel::Summary {
@@ -3994,9 +4036,28 @@ impl Ntkg {
             )
             .into());
         }
-        let norm = vector.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
-        let norm_f = if norm > 0.0 { norm as f32 } else { 1.0 };
-        let unit: Vec<f32> = vector.iter().map(|x| x / norm_f).collect();
+        if !vector.iter().all(|x| x.is_finite()) {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "embedding vector contains NaN or infinite values",
+                "Ensure every vector component is a finite f32.",
+            )
+            .into());
+        }
+        let norm = vector
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() || norm <= 0.0 {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "embedding vector must have a positive finite norm",
+                "Provide a non-zero embedding vector.",
+            )
+            .into());
+        }
+        let unit: Vec<f32> = vector.iter().map(|&x| (x as f64 / norm) as f32).collect();
         let max_abs = unit
             .iter()
             .map(|x| x.abs())
@@ -4007,10 +4068,11 @@ impl Ntkg {
             .iter()
             .map(|x| ((x / scale).round().clamp(-127.0, 127.0) as i8) as u8)
             .collect();
+        let bq = pack_bq(&unit);
         self.conn.execute(
-            "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![item_id, model, vector.len() as i64, scale as f64, qvec],
+            "INSERT OR REPLACE INTO memory_embeddings (item_id, model, dim, scale, vec, bq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![item_id, model, vector.len() as i64, scale as f64, qvec, bq],
         )?;
         // Drop any stale graph-propagated vector for this item until `propagate_embeddings` runs again.
         let _ = self.conn.execute(
@@ -4171,8 +4233,8 @@ impl Ntkg {
         let mut items_propagated = 0usize;
         {
             let mut ins = tx.prepare(
-                "INSERT OR REPLACE INTO memory_graph_embeddings (item_id, model, dim, scale, vec)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO memory_graph_embeddings (item_id, model, dim, scale, vec, bq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for (id, vec) in &cur {
                 if !incoming.contains_key(id) {
@@ -4188,7 +4250,8 @@ impl Ntkg {
                     .iter()
                     .map(|x| ((x / scale).round().clamp(-127.0, 127.0) as i8) as u8)
                     .collect();
-                ins.execute(params![id, model, vec.len() as i64, scale as f64, qvec])?;
+                let bq = pack_bq(vec);
+                ins.execute(params![id, model, vec.len() as i64, scale as f64, qvec, bq])?;
                 items_propagated += 1;
             }
         }
@@ -4401,106 +4464,52 @@ impl Ntkg {
             base_opts,
         )?;
 
-        // 2. Scan bi-temporally valid, scope-allowed items with stored embeddings of matching dim.
-        let q_norm = qvec.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>().sqrt();
-        if q_norm <= 0.0 {
+        // 2. Two-stage vector search: bounded top-K 1-bit BQ Hamming coarse scan (`POPCNT`)
+        // followed by exact `i8` cosine rescoring + `MemoryItem` hydration on only the top candidates.
+        if !qvec.iter().all(|x| x.is_finite()) {
             return Ok(res);
         }
-        let dim = qvec.len() as i64;
-        let mut vec_stmt = self.conn.prepare_cached(
-            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
-                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                    m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
-                    e.scale, e.vec
-               FROM memory_embeddings e
-               JOIN memory_items m ON m.id = e.item_id
-              WHERE e.dim = ?1
-                AND m.status = 'active'
-                AND m.scope IN (SELECT value FROM json_each(?2))
-                AND (?5 IS NULL OR m.category = ?5)
-                AND COALESCE(m.approved_at, m.recorded_at) <= ?4
-                AND m.effective_from <= ?3
-                AND (
-                    m.retired_at IS NULL
-                    OR m.retired_at > ?3
-                    OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
-                )",
-        )?;
-
-        let mut vec_scored: Vec<(f64, MemoryItem)> = Vec::new();
-        for row in vec_stmt.query_map(
-            params![dim, scopes_json, as_of_v, known, cat_filter],
-            |r| {
-                let item = row_to_item(r)?;
-                let scale: f64 = r.get(20)?;
-                let blob: Vec<u8> = r.get(21)?;
-                Ok((item, scale, blob))
-            },
-        )? {
-            let (item, scale, blob) = row?;
-            if blob.len() != qvec.len() {
-                continue;
-            }
-            let dot: f64 = qvec
-                .iter()
-                .zip(blob.iter())
-                .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
-                .sum();
-            let cos = dot / q_norm;
-            if cos > 0.25 {
-                vec_scored.push((cos, item));
-            }
+        let q_norm = qvec
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt();
+        if !q_norm.is_finite() || q_norm <= 0.0 {
+            return Ok(res);
         }
+        let q_bq = pack_bq(qvec);
+        let allowed_scopes: Vec<String> = serde_json::from_str(&scopes_json)?;
+        let vec_scored = self.scan_vector_table(
+            "memory_embeddings",
+            qvec,
+            &q_bq,
+            q_norm,
+            &allowed_scopes,
+            &scopes_json,
+            &as_of_v,
+            &known,
+            cat_filter.as_deref(),
+            limit,
+        )?;
 
         // 2b. Scan optional graph-modified embeddings (`memory_graph_embeddings`) only for live
         // (non-time-travel) queries so post-checkpoint edges never influence historical `known_as_of` snapshots.
-        let mut gvec_scored: Vec<(f64, MemoryItem)> = Vec::new();
-        if known_as_of.is_none() {
-            let mut gvec_stmt = self.conn.prepare_cached(
-                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
-                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
-                        e.scale, e.vec
-                   FROM memory_graph_embeddings e
-                   JOIN memory_items m ON m.id = e.item_id
-                  WHERE e.dim = ?1
-                    AND m.status = 'active'
-                    AND m.scope IN (SELECT value FROM json_each(?2))
-                    AND (?5 IS NULL OR m.category = ?5)
-                    AND COALESCE(m.approved_at, m.recorded_at) <= ?4
-                    AND m.effective_from <= ?3
-                    AND (
-                        m.retired_at IS NULL
-                        OR m.retired_at > ?3
-                        OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?4)
-                    )",
-            )?;
-            for row in gvec_stmt.query_map(
-                params![dim, scopes_json, as_of_v, known, cat_filter],
-                |r| {
-                    let item = row_to_item(r)?;
-                    let scale: f64 = r.get(20)?;
-                    let blob: Vec<u8> = r.get(21)?;
-                    Ok((item, scale, blob))
-                },
-            )? {
-                let (item, scale, blob) = row?;
-                if blob.len() != qvec.len() {
-                    continue;
-                }
-                let dot: f64 = qvec
-                    .iter()
-                    .zip(blob.iter())
-                    .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
-                    .sum();
-                let cos = dot / q_norm;
-                if cos > 0.25 {
-                    gvec_scored.push((cos, item));
-                }
-            }
-        }
+        let gvec_scored = if known_as_of.is_none() {
+            self.scan_vector_table(
+                "memory_graph_embeddings",
+                qvec,
+                &q_bq,
+                q_norm,
+                &allowed_scopes,
+                &scopes_json,
+                &as_of_v,
+                &known,
+                cat_filter.as_deref(),
+                limit,
+            )?
+        } else {
+            Vec::new()
+        };
 
         if vec_scored.is_empty() && gvec_scored.is_empty() {
             if opts.detail == DetailLevel::Summary {
@@ -4528,11 +4537,6 @@ impl Ntkg {
             }
             return Ok(res);
         }
-
-        vec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        vec_scored.truncate(limit * 2);
-        gvec_scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        gvec_scored.truncate(limit * 2);
 
         // 3. 3-way Reciprocal Rank Fusion (RRF, k = 60) across BM25, original vectors, and graph-modified vectors.
         let mut rrf_scores: HashMap<String, f64> = HashMap::new();
@@ -4562,15 +4566,9 @@ impl Ntkg {
         fused.sort_by(|a, b| a.bm25.partial_cmp(&b.bm25).unwrap_or(std::cmp::Ordering::Equal));
         fused.truncate(limit);
 
-        if opts.track_access {
-            let mut upd = self.conn.prepare_cached(
-                "UPDATE memory_items
-                    SET access_count = access_count + 1, last_accessed_at = ?1
-                  WHERE id = ?2",
-            )?;
-            for h in &fused {
-                upd.execute(params![as_of_v, &h.item.id])?;
-            }
+        if opts.track_access && !fused.is_empty() {
+            let ids: Vec<&str> = fused.iter().map(|h| h.item.id.as_str()).collect();
+            self.bump_access_counts(&as_of_v, &ids)?;
         }
 
         if opts.detail == DetailLevel::Summary {
@@ -4597,6 +4595,281 @@ impl Ntkg {
             opts.max_context_chars,
         );
         Ok(res)
+    }
+
+    /// Update `access_count` and `last_accessed_at` for retrieved items without invalidating
+    /// warm `BqTableCache` entries (access counters do not affect BQ visibility or vectors).
+    fn bump_access_counts(&self, as_of: &str, item_ids: &[&str]) -> Result<()> {
+        let prev_changes = self.conn.total_changes();
+        let mut upd = self.conn.prepare_cached(
+            "UPDATE memory_items
+                SET access_count = access_count + 1, last_accessed_at = ?1
+              WHERE id = ?2",
+        )?;
+        for id in item_ids {
+            upd.execute(params![as_of, id])?;
+        }
+        let new_changes = self.conn.total_changes();
+        if new_changes != prev_changes {
+            let mut cache_map = self.bq_cache.borrow_mut();
+            for entry in cache_map.values_mut() {
+                if entry.total_changes == prev_changes {
+                    entry.total_changes = new_changes;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Two-stage vector scan over `memory_embeddings` or `memory_graph_embeddings`:
+    /// Stage 1 scans a lazily populated, write-invalidated flat 1-bit BQ array in pure Rust
+    /// (`POPCNT` Hamming distance with a bounded top-K heap; legacy `bq IS NULL` rows are
+    /// rescored separately in bounded batches so they never displace BQ candidates).
+    /// Stage 2 hydrates `MemoryItem` + exact `i8` cosine rescoring while re-enforcing all
+    /// scope, category, status, dimension, and bi-temporal predicates in SQLite.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_vector_table(
+        &self,
+        table: &'static str,
+        qvec: &[f32],
+        q_bq: &[u8],
+        q_norm: f64,
+        allowed_scopes: &[String],
+        scopes_json: &str,
+        as_of_v: &str,
+        known: &str,
+        cat_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(f64, MemoryItem)>> {
+        debug_assert!(matches!(
+            table,
+            "memory_embeddings" | "memory_graph_embeddings"
+        ));
+        const MAX_BQ_CACHE_ENTRIES: usize = 4;
+        let dim = qvec.len() as i64;
+        let stride = q_bq.len();
+        let data_version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        let total_changes = self.conn.total_changes();
+
+        {
+            let mut cache_map = self.bq_cache.borrow_mut();
+            let any_stale = cache_map
+                .values()
+                .any(|c| c.data_version != data_version || c.total_changes != total_changes);
+            if any_stale {
+                cache_map.clear();
+            }
+            if !cache_map.contains_key(&(table, dim)) {
+                if cache_map.len() >= MAX_BQ_CACHE_ENTRIES {
+                    cache_map.clear();
+                }
+                let load_sql = format!(
+                    "SELECT m.seq, m.scope, m.category, m.effective_from, m.retired_at,
+                            COALESCE(m.approved_at, m.recorded_at), m.retired_recorded_at, e.bq
+                       FROM {table} e
+                       JOIN memory_items m ON m.id = e.item_id
+                      WHERE e.dim = ?1 AND m.status = 'active'"
+                );
+                let mut stmt = self.conn.prepare_cached(&load_sql)?;
+                let mut scopes: HashMap<String, u32> = HashMap::new();
+                let mut categories: HashMap<String, u32> = HashMap::new();
+                let mut meta: Vec<BqRowMeta> = Vec::new();
+                let mut bq_bytes: Vec<u8> = Vec::new();
+                let mut rows = stmt.query(params![dim])?;
+                while let Some(r) = rows.next()? {
+                    let seq: i64 = r.get(0)?;
+                    let sc: String = r.get(1)?;
+                    let cat: String = r.get(2)?;
+                    let eff: String = r.get(3)?;
+                    let ret: Option<String> = r.get(4)?;
+                    let eff_rec: String = r.get(5)?;
+                    let ret_rec: Option<String> = r.get(6)?;
+                    let next_sc = scopes.len() as u32;
+                    let scope_id = *scopes.entry(sc).or_insert(next_sc);
+                    let next_cat = categories.len() as u32;
+                    let cat_id = *categories.entry(cat).or_insert(next_cat);
+                    let has_bq = match r.get_ref(7)? {
+                        rusqlite::types::ValueRef::Blob(b) if b.len() == stride => {
+                            bq_bytes.extend_from_slice(b);
+                            true
+                        }
+                        _ => {
+                            bq_bytes.resize(bq_bytes.len() + stride, 0);
+                            false
+                        }
+                    };
+                    meta.push(BqRowMeta {
+                        seq,
+                        scope_id,
+                        cat_id,
+                        effective_from: eff,
+                        retired_at: ret,
+                        eff_recorded_at: eff_rec,
+                        retired_recorded_at: ret_rec,
+                        has_bq,
+                    });
+                }
+                cache_map.insert(
+                    (table, dim),
+                    BqTableCache {
+                        data_version,
+                        total_changes,
+                        stride,
+                        scopes,
+                        categories,
+                        meta,
+                        bq_bytes,
+                    },
+                );
+            }
+        }
+
+        let rescore_cap = (limit * 20).clamp(200, 500);
+        let mut heap: std::collections::BinaryHeap<(u32, i64)> =
+            std::collections::BinaryHeap::with_capacity(rescore_cap + 1);
+        let mut legacy_seqs: Vec<i64> = Vec::new();
+        {
+            let cache_map = self.bq_cache.borrow();
+            let cache = &cache_map[&(table, dim)];
+            if cache.meta.is_empty() {
+                return Ok(Vec::new());
+            }
+            let allowed_ids: Vec<u32> = allowed_scopes
+                .iter()
+                .filter_map(|s| cache.scopes.get(s).copied())
+                .collect();
+            if allowed_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let req_cat = match cat_filter {
+                Some(c) => match cache.categories.get(c) {
+                    Some(&id) => Some(id),
+                    None => return Ok(Vec::new()),
+                },
+                None => None,
+            };
+
+            for (i, m) in cache.meta.iter().enumerate() {
+                if !allowed_ids.contains(&m.scope_id) {
+                    continue;
+                }
+                if let Some(cid) = req_cat {
+                    if m.cat_id != cid {
+                        continue;
+                    }
+                }
+                if m.eff_recorded_at.as_str() > known || m.effective_from.as_str() > as_of_v {
+                    continue;
+                }
+                if let Some(ref ret) = m.retired_at {
+                    let alive_valid = ret.as_str() > as_of_v;
+                    let alive_known = m
+                        .retired_recorded_at
+                        .as_deref()
+                        .is_some_and(|rr| rr > known);
+                    if !alive_valid && !alive_known {
+                        continue;
+                    }
+                }
+                if m.has_bq {
+                    let off = i * cache.stride;
+                    let dist = hamming_distance(q_bq, &cache.bq_bytes[off..off + cache.stride]);
+                    if heap.len() < rescore_cap {
+                        heap.push((dist, m.seq));
+                    } else if let Some(&(worst_dist, _)) = heap.peek() {
+                        if dist < worst_dist {
+                            heap.pop();
+                            heap.push((dist, m.seq));
+                        }
+                    }
+                } else {
+                    legacy_seqs.push(m.seq);
+                }
+            }
+        }
+        if heap.is_empty() && legacy_seqs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let bq_seqs: Vec<i64> = heap.into_iter().map(|(_, seq)| seq).collect();
+        let hydrate_sql = if cat_filter.is_some() {
+            format!(
+                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
+                        e.scale, e.vec
+                   FROM memory_items m
+                   JOIN {table} e ON e.item_id = m.id
+                  WHERE m.seq IN (SELECT value FROM json_each(?1))
+                    AND m.status = 'active'
+                    AND m.scope IN (SELECT value FROM json_each(?2))
+                    AND e.dim = ?3
+                    AND m.effective_from <= ?4
+                    AND COALESCE(m.approved_at, m.recorded_at) <= ?5
+                    AND (m.retired_at IS NULL OR m.retired_at > ?4 OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5))
+                    AND m.category = ?6"
+            )
+        } else {
+            format!(
+                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
+                        e.scale, e.vec
+                   FROM memory_items m
+                   JOIN {table} e ON e.item_id = m.id
+                  WHERE m.seq IN (SELECT value FROM json_each(?1))
+                    AND m.status = 'active'
+                    AND m.scope IN (SELECT value FROM json_each(?2))
+                    AND e.dim = ?3
+                    AND m.effective_from <= ?4
+                    AND COALESCE(m.approved_at, m.recorded_at) <= ?5
+                    AND (m.retired_at IS NULL OR m.retired_at > ?4 OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5))"
+            )
+        };
+        let mut hyd_stmt = self.conn.prepare_cached(&hydrate_sql)?;
+        let mut scored: Vec<(f64, MemoryItem)> = Vec::new();
+
+        let mut score_batch = |batch: &[i64]| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let seqs_json = serde_json::to_string(batch)?;
+            let mut rows = if let Some(cat) = cat_filter {
+                hyd_stmt.query(params![seqs_json, scopes_json, dim, as_of_v, known, cat])?
+            } else {
+                hyd_stmt.query(params![seqs_json, scopes_json, dim, as_of_v, known])?
+            };
+            while let Some(r) = rows.next()? {
+                let item = row_to_item(r)?;
+                let scale: f64 = r.get(20)?;
+                let blob: Vec<u8> = r.get(21)?;
+                if blob.len() != qvec.len() {
+                    continue;
+                }
+                let dot: f64 = qvec
+                    .iter()
+                    .zip(blob.iter())
+                    .map(|(q, &b)| (*q as f64) * ((b as i8) as f64) * scale)
+                    .sum();
+                let cos = dot / q_norm;
+                if cos > 0.25 {
+                    scored.push((cos, item));
+                }
+            }
+            Ok(())
+        };
+
+        score_batch(&bq_seqs)?;
+        for chunk in legacy_seqs.chunks(500) {
+            score_batch(chunk)?;
+        }
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored.truncate(limit * 2);
+        Ok(scored)
     }
 
     /// Dispatch any manifest tool call by name + JSON arguments (used by MCP and programmatic callers).
@@ -5245,6 +5518,34 @@ fn format_provenance(item: &MemoryItem) -> String {
         out.push_str(&format!(" | trust:{}", item.source_trust.as_str()));
     }
     out
+}
+
+/// Pack sign bits (`x >= 0.0` -> 1, `x < 0.0` -> 0) into `dim.div_ceil(8)` bytes for 1-bit BQ.
+fn pack_bq(vec: &[f32]) -> Vec<u8> {
+    let mut out = vec![0u8; vec.len().div_ceil(8)];
+    for (i, &x) in vec.iter().enumerate() {
+        if x >= 0.0 {
+            out[i >> 3] |= 1u8 << (i & 7);
+        }
+    }
+    out
+}
+
+/// Fast Hamming distance between two equal-length 1-bit BQ blobs using 64-bit POPCNT chunks.
+#[inline]
+fn hamming_distance(a: &[u8], b: &[u8]) -> u32 {
+    let mut dist = 0u32;
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        let ux = u64::from_le_bytes(*x);
+        let uy = u64::from_le_bytes(*y);
+        dist += (ux ^ uy).count_ones();
+    }
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        dist += (x ^ y).count_ones();
+    }
+    dist
 }
 
 fn utc_now_rfc3339() -> String {
