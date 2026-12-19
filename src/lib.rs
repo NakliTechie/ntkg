@@ -1847,8 +1847,8 @@ impl Ntkg {
         let id = sanitize_id(id, "id")?;
         let actor = sanitize_opt(&decided_by.map(ToString::to_string), "decided_by")?;
         let approved_ts = match approved_at {
-            Some(ts) => Some(validate_record_time(ts, "approved_at")?),
-            None => None,
+            Some(ts) => validate_record_time(ts, "approved_at")?,
+            None => utc_now_rfc3339(),
         };
         let expected = match expected_active_id {
             Some(e) => Some(sanitize_id(e, "expected_active_id")?),
@@ -1901,7 +1901,7 @@ impl Ntkg {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::edit_pending(&tx, &id, edits, actor.as_deref())?;
-        let result = Self::activate_pending(&tx, &id, policy, None, actor, Some(approved), replaces)?;
+        let result = Self::activate_pending(&tx, &id, policy, None, actor, approved, replaces)?;
         tx.commit()?;
         Ok(result)
     }
@@ -1984,7 +1984,7 @@ impl Ntkg {
         policy: ConflictPolicy,
         expected: Option<String>,
         actor: Option<String>,
-        approved_ts: Option<String>,
+        approved_ts: String,
         replaces: Option<&str>,
     ) -> Result<ApproveOutcome> {
         let MemoryItem {
@@ -2033,17 +2033,14 @@ impl Ntkg {
                 .into());
             }
         }
-        if let Some(ref ts) = approved_ts {
-            if ts < &recorded_at {
-                return Err(NtkgError::new(
-                    ErrorCode::ValidationError,
-                    format!("approved_at \"{ts}\" cannot precede draft recorded_at \"{recorded_at}\""),
-                    "Pass `approved_at` >= the draft's `recorded_at`.",
-                )
-                .into());
-            }
+        if approved_ts < recorded_at {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("approval {approved_ts} cannot precede draft record time {recorded_at}"),
+                "Supply a decision time at or after the draft record time.",
+            ).into());
         }
-        let retire_rec = approved_ts.as_deref().unwrap_or(&recorded_at);
+        let retire_rec = approved_ts.as_str();
 
         let mut superseded_ids = Vec::new();
         if let Some(rep) = replaces {
@@ -2121,7 +2118,7 @@ impl Ntkg {
             "UPDATE memory_items
                 SET status = 'active',
                     decided_by = COALESCE(?2, decided_by),
-                    approved_at = COALESCE(?3, approved_at)
+                    approved_at = ?3
               WHERE id = ?1",
             params![id, actor, approved_ts],
         )?;
@@ -2174,29 +2171,16 @@ impl Ntkg {
         }
         let eff_from = edits.effective_from.clone().unwrap_or(draft.effective_from);
         let approved_rec = match edits.recorded_at.as_deref() {
-            Some(r) => {
-                let norm = validate_record_time(r, "recorded_at")?;
-                if norm < draft.recorded_at {
-                    return Err(NtkgError::new(
-                        ErrorCode::ValidationError,
-                        format!(
-                            "approval recorded_at \"{norm}\" cannot precede draft recorded_at \"{}\"",
-                            draft.recorded_at
-                        ),
-                        "Pass `edits.recorded_at` >= the draft's `recorded_at`.",
-                    )
-                    .into());
-                }
-                norm
-            }
-            None => {
-                if eff_from > draft.recorded_at {
-                    eff_from.clone()
-                } else {
-                    draft.recorded_at.clone()
-                }
-            }
+            Some(r) => validate_record_time(r, "recorded_at")?,
+            None => utc_now_rfc3339(),
         };
+        if approved_rec < draft.recorded_at {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "approval cannot precede the draft record time",
+                "Supply edits.recorded_at at or after the draft record time.",
+            ).into());
+        }
 
         let edited_item = NewMemoryItem {
             id: active_id.clone(),
@@ -2993,6 +2977,7 @@ impl Ntkg {
         let where_clause = "WHERE scope IN (SELECT value FROM json_each(?1))
               AND (?2 IS NULL OR status = ?2)
               AND (?3 IS NULL OR category = ?3)
+              AND (status != 'pending' OR (retired_at IS NULL AND replaced_by IS NULL))
               AND (?6 IS NULL OR (status = 'active' AND COALESCE(approved_at, recorded_at) <= ?6))
               AND (
                   (?4 IS NOT NULL AND effective_from <= ?4 AND (retired_at IS NULL OR retired_at > ?4 OR retired_recorded_at > ?6))

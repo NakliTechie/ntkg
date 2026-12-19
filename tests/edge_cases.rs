@@ -2389,6 +2389,7 @@ fn e119_approve_with_edits_links_draft_and_replaces_old_fact() {
             "draft-1",
             &ntkg::ItemEdits {
                 body: Some("22 days annual leave.".into()),
+                effective_from: Some("2026-02-01".into()),
                 ..Default::default()
             },
             Some("old-1"),
@@ -2407,6 +2408,13 @@ fn e119_approve_with_edits_links_draft_and_replaces_old_fact() {
 
     // Draft is no longer counted as pending in stats or pending queries.
     assert_eq!(s.stats().unwrap().pending_items, 0);
+    let scopes = ["company".to_string()];
+    for status in [None, Some(ntkg::FactStatus::Pending)] {
+        let queue = s.query(&ntkg::ItemFilter {
+            scopes: &scopes, status, valid_as_of: Some("2026-01-15"), ..Default::default()
+        }).unwrap();
+        assert!(!queue.items.iter().any(|i| i.id == "draft-1"));
+    }
     let draft_after = s.get("draft-1").unwrap().item;
     assert_eq!(draft_after.status, ntkg::FactStatus::Pending);
     assert!(s.approve("draft-1", ConflictPolicy::Warn, None).is_err());
@@ -4416,4 +4424,20 @@ fn implicit_in_place_approval_does_not_backdate_corrected_text() {
         .unwrap()
         .answerable
     );
+}
+
+#[test]
+fn plain_approval_records_decision_after_pending_edits_and_newer_conflicts() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let draft = item("draft", "company", "hr", Some("budget"), "Budget", "typo", "2000-01-01");
+    s.insert_with_governance(&draft, ConflictPolicy::Warn, None, ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract).unwrap();
+    s.insert(&item("old", "company", "hr", Some("budget"), "Budget", "original", "2000-01-03")).unwrap();
+    let edits = ntkg::ItemEdits { body: Some("corrected".into()), ..Default::default() };
+    s.update_pending("draft", &edits, "author").unwrap();
+    s.approve("draft", ConflictPolicy::AutoSupersede, None).unwrap();
+    let decision = s.get("draft").unwrap().item.approved_at.unwrap();
+    assert_eq!(s.diff(&decision, &decision).unwrap().total_added, 1);
+    assert!(!s.retrieve_bitemporal("corrected", CallerContext::default(), "2000-02-01",
+        Some("2000-01-04"), 0, 5, None).unwrap().answerable);
 }
