@@ -2313,7 +2313,7 @@ impl Ntkg {
             )
             .into());
         }
-        tx.execute("UPDATE memory_items SET status='rejected', decided_by=?2, retired_recorded_at=?3 WHERE id=?1",
+        tx.execute("UPDATE memory_items SET status='rejected', decided_by=COALESCE(?2, decided_by), retired_recorded_at=?3 WHERE id=?1",
             params![id, actor, rejected])?;
         tx.commit()?;
         Ok(RejectOutcome {

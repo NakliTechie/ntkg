@@ -4297,6 +4297,16 @@ fn rejection_timestamp_is_validated_and_preserved() {
         ntkg::SourceTrust::ExternalExtract,
     )
     .unwrap();
+    let mut jsonl = Vec::new();
+    s.export_jsonl(&mut jsonl).unwrap();
+    let mut row: Value = serde_json::from_slice(&jsonl).unwrap();
+    row["decided_by"] = json!("prior-reviewer");
+    let mut imported = Ntkg::open_in_memory().unwrap();
+    let data = serde_json::to_vec(&row).unwrap();
+    imported.import_jsonl(data.as_slice(), ConflictPolicy::Warn).unwrap();
+    imported.reject_at("draft", None, "2026-01-02").unwrap();
+    assert_eq!(imported.get("draft").unwrap().item.decided_by.as_deref(), Some("prior-reviewer"));
+
     assert!(s.reject_at("draft", None, "2025-12-31").is_err());
     let ts = "2026-01-02T12:34:56Z";
     s.dispatch_tool(
@@ -4388,6 +4398,8 @@ fn implicit_in_place_approval_does_not_backdate_corrected_text() {
         body: Some("corrected".into()),
         ..Default::default()
     };
+    assert!(s.approve_in_place("draft", &edits, None, ConflictPolicy::Warn, None, Some("1999-12-31")).is_err());
+    assert_eq!(s.get("draft").unwrap().item.body, "typo");
     s.approve_in_place("draft", &edits, None, ConflictPolicy::Warn, None, None)
         .unwrap();
     assert!(s.get("draft").unwrap().item.approved_at.is_some());
