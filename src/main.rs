@@ -975,24 +975,21 @@ fn run_mcp(
                             check_scope_str(req_sc).and_then(|()| store.dispatch_tool(name, &args))
                         }
                         "ntkg_promote" => {
-                            let from_id = args.get("from_id").and_then(Value::as_str).unwrap_or("");
+                            let item_id = args.get("id").and_then(Value::as_str).unwrap_or("");
                             let to_scope = args.get("to_scope").and_then(Value::as_str).unwrap_or("");
-                            check_item_in_scope(&store, from_id)
+                            check_item_in_scope(&store, item_id)
                                 .and_then(|()| check_scope_str(to_scope))
                                 .and_then(|()| store.dispatch_tool(name, &args))
                         }
                         "ntkg_supersede" => {
                             let old_id = args.get("old_id").and_then(Value::as_str).unwrap_or("");
                             let new_sc = args
-                                .get("new_item")
+                                .get("item")
                                 .and_then(|n| n.get("scope"))
                                 .and_then(Value::as_str)
-                                .or_else(|| args.get("scope").and_then(Value::as_str));
+                                .unwrap_or("");
                             check_item_in_scope(&store, old_id)
-                                .and_then(|()| match new_sc {
-                                    Some(sc) => check_scope_str(sc),
-                                    None => Ok(()),
-                                })
+                                .and_then(|()| check_scope_str(new_sc))
                                 .and_then(|()| store.dispatch_tool(name, &args))
                         }
                         "ntkg_retire" | "ntkg_approve" | "ntkg_reject" => {
@@ -1001,10 +998,10 @@ fn run_mcp(
                                 .and_then(|()| store.dispatch_tool(name, &args))
                         }
                         "ntkg_merge" => {
-                            let dup_id = args.get("duplicate_id").and_then(Value::as_str).unwrap_or("");
-                            let can_id = args.get("canonical_id").and_then(Value::as_str).unwrap_or("");
-                            check_item_in_scope(&store, dup_id)
-                                .and_then(|()| check_item_in_scope(&store, can_id))
+                            let from_id = args.get("from_id").and_then(Value::as_str).unwrap_or("");
+                            let into_id = args.get("into_id").and_then(Value::as_str).unwrap_or("");
+                            check_item_in_scope(&store, from_id)
+                                .and_then(|()| check_item_in_scope(&store, into_id))
                                 .and_then(|()| store.dispatch_tool(name, &args))
                         }
                         "ntkg_edge" => {

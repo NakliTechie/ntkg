@@ -3972,8 +3972,11 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         "H4: repeated revert_to must preserve restored edges"
     );
 
-    // H2 & H3: locked MCP blocks cross-scope mutations (promote) and filters cross-scope edges in ntkg_get.
+    // H2 & H3: locked MCP blocks cross-scope mutations (promote, supersede, merge) while allowing
+    // valid in-scope mutations, and filters cross-scope edges in ntkg_get.
     s.insert(&item("pub-node", "company", "ops", None, "Public", "Public.", "2026-01-01"))
+        .unwrap();
+    s.insert(&item("eng-node", "dept:eng", "ops", None, "Eng", "Eng fact.", "2026-01-01"))
         .unwrap();
     s.insert(&item("priv-node", "user:secret", "ops", None, "Secret", "Secret.", "2026-01-01"))
         .unwrap();
@@ -3991,8 +3994,11 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         let stdin = child.stdin.as_mut().unwrap();
         let reqs = [
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ntkg_get","arguments":{"id":"pub-node"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ntkg_promote","arguments":{"from_id":"priv-node","to_scope":"dept:eng","effective_from":"2026-06-01","updated_by":"attacker"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ntkg_promote","arguments":{"id":"priv-node","to_scope":"dept:eng","promoted_at":"2026-06-01"}}}),
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ntkg_stats","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ntkg_supersede","arguments":{"old_id":"eng-node","item":{"id":"eng-node-v2","scope":"user:secret","category":"ops","title":"Hijack","body":"Hijack.","effective_from":"2026-06-01","updated_by":"attacker"}}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ntkg_merge","arguments":{"from_id":"eng-node","into_id":"priv-node","merged_at":"2026-06-01"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ntkg_promote","arguments":{"id":"eng-node","to_scope":"company","promoted_at":"2026-06-01"}}}),
         ];
         for r in reqs {
             writeln!(stdin, "{r}").unwrap();
@@ -4004,7 +4010,7 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 6);
     // H3: ntkg_get on pub-node must hide the edge pointing to user:secret
     let get_txt = lines[0]["result"]["content"][0]["text"].as_str().unwrap();
     let get_val: Value = serde_json::from_str(get_txt).unwrap();
@@ -4013,7 +4019,17 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         "H3: locked ntkg_get must filter cross-scope outgoing edges"
     );
     // H2: ntkg_promote on user:secret must be rejected with isError=true
-    assert_eq!(lines[1]["result"]["isError"], json!(true), "H2: locked promote must fail");
+    assert_eq!(lines[1]["result"]["isError"], json!(true), "H2: locked promote on priv-node must fail");
     // M15: ntkg_stats under scope lock must be rejected with isError=true
     assert_eq!(lines[2]["result"]["isError"], json!(true), "M15: locked stats must fail");
+    // H2: ntkg_supersede into out-of-scope item.scope must be rejected
+    assert_eq!(lines[3]["result"]["isError"], json!(true), "H2: locked supersede into user:secret must fail");
+    // H2: ntkg_merge into out-of-scope into_id must be rejected
+    assert_eq!(lines[4]["result"]["isError"], json!(true), "H2: locked merge into priv-node must fail");
+    // Positive check: valid in-scope ntkg_promote (dept:eng -> company) must SUCCEED
+    assert!(
+        lines[5]["result"]["isError"].is_null(),
+        "valid in-scope locked promote must succeed, got: {}",
+        lines[5]
+    );
 }
