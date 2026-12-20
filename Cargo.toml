@@ -8,7 +8,7 @@ description = "Single-file bi-temporal knowledge graph and stdio MCP server in R
 repository = "https://github.com/NakliTechie/ntkg"
 keywords = ["knowledge-graph", "sqlite", "fts5", "mcp", "bitemporal"]
 categories = ["database", "command-line-utilities"]
-exclude = ["marketing/*.mp4", "plan/"]
+exclude = ["marketing/*.mp4", "plan/", "site/"]
 
 [features]
 default = ["bundled", "cli"]

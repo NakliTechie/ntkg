@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ntkg — Single-file bi-temporal knowledge graph in Rust</title>
+  <meta name="description" content="Single-file bi-temporal knowledge graph, 1-bit BQ vector search, SHA-256 quote verification, and 18-tool stdio MCP server in Rust over SQLite + FTS5.">
+  <link rel="canonical" href="https://ntkg.naklitechie.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ntkg.naklitechie.com/">
+  <meta property="og:title" content="ntkg — Bi-temporal knowledge graph in one SQLite file">
+  <meta property="og:description" content="FTS5 + 1-bit BQ vectors (1.21 ms p50 at 100K) · SHA-256 quote verification · 18 stdio MCP tools · Zero servers, zero API keys.">
+  <meta property="og:image" content="https://ntkg.naklitechie.com/social.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ntkg — Bi-temporal knowledge graph in one SQLite file">
+  <meta name="twitter:description" content="Single-file Rust crate, CLI, and 18-tool stdio MCP server over SQLite + FTS5. 1.21 ms p50 at 100K facts.">
+  <meta name="twitter:image" content="https://ntkg.naklitechie.com/social.png">
+  <style>
+    :root {
+      --bg-light: #fafafa;
+      --bg-dark: #0b0f17;
+      --surface-light: #ffffff;
+      --surface-dark: #111827;
+      --border-light: #e2e8f0;
+      --border-dark: #1e293b;
+      --text-light: #0f172a;
+      --text-dark: #f8fafc;
+      --muted-light: #475569;
+      --muted-dark: #94a3b8;
+      --accent-light: #0369a1;
+      --accent-dark: #38bdf8;
+      --code-bg-light: #f1f5f9;
+      --code-bg-dark: #0f172a;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --code-bg: var(--code-bg-light);
+
+      color-scheme: light dark;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --code-bg: var(--code-bg-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --code-bg: light-dark(var(--code-bg-light), var(--code-bg-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      padding: 2.5rem 1.25rem 4rem;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+    }
+
+    .wordmark {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .badge {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.75rem;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+    }
+
+    nav {
+      display: flex;
+      gap: 1.25rem;
+      font-size: 0.92rem;
+    }
+
+    nav a {
+      color: var(--muted);
+      text-decoration: none;
+    }
+
+    nav a:hover, nav a:focus-visible {
+      color: var(--accent);
+      text-decoration: underline;
+    }
+
+    h1, h2, h3 {
+      text-wrap: balance;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+    }
+
+    p, li {
+      text-wrap: pretty;
+    }
+
+    .hero {
+      padding: 3rem 0 2rem;
+    }
+
+    .hero h1 {
+      font-size: clamp(2rem, 4.5vw, 3rem);
+      margin: 0 0 1rem;
+    }
+
+    .hero p {
+      font-size: 1.12rem;
+      color: var(--muted);
+      max-width: 66ch;
+      margin: 0 0 1.75rem;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 2.25rem;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.65rem 1.15rem;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      text-decoration: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+    }
+
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #0b0f17;
+    }
+
+    .btn:hover { opacity: 0.9; }
+
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 0.9rem;
+      margin: 1.5rem 0 2.5rem;
+    }
+
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.15rem;
+    }
+
+    .metric strong {
+      display: block;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 1.45rem;
+      color: var(--text);
+    }
+
+    .metric span {
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+
+    section {
+      padding: 2rem 0;
+      border-top: 1px solid var(--border);
+    }
+
+    h2 {
+      font-size: 1.35rem;
+      margin: 0 0 1rem;
+    }
+
+    .copyable {
+      position: relative;
+      margin: 0.85rem 0 1.25rem;
+    }
+
+    pre {
+      margin: 0;
+      padding: 1rem 3.5rem 1rem 1.1rem;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.86rem;
+      line-height: 1.55;
+    }
+
+    .copy {
+      position: absolute;
+      inset-block-start: 0.55rem;
+      inset-inline-end: 0.55rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+    }
+
+    .copy-button {
+      min-inline-size: 28px;
+      min-block-size: 28px;
+      padding: 0.25rem 0.55rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      cursor: pointer;
+    }
+
+    .copy-button:hover { border-color: var(--accent); }
+
+    .tip {
+      font-size: 0.75rem;
+      color: var(--accent);
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+
+    .copy-button[data-copied] + .tip,
+    .copy-button[data-failed] + .tip {
+      opacity: 1;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 1rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1.15rem 1.25rem;
+    }
+
+    .card h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1rem;
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.9rem;
+      margin-top: 0.75rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 0.65rem 0.75rem;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    td.num, th.num {
+      text-align: right;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    footer {
+      margin-top: 2.5rem;
+      padding-top: 1.5rem;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    footer a { color: var(--muted); text-decoration: none; }
+    footer a:hover { color: var(--accent); text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <a class="wordmark" href="/">ntkg</a>
+        <span class="badge">v0.12.0 · Apache-2.0 · Rust</span>
+      </div>
+      <nav aria-label="Primary">
+        <a href="#install">Install</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#capabilities">Capabilities</a>
+        <a href="https://crates.io/crates/ntkg">crates.io</a>
+        <a href="https://github.com/NakliTechie/ntkg">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <div class="hero">
+        <h1>Bi-temporal knowledge graph in one SQLite file.</h1>
+        <p>
+          <code>ntkg</code> stores bi-temporal facts, bi-temporal edges, SHA-256 source documents, and 1-bit Binary Quantized vectors in a single SQLite file — serving a Rust crate, a CLI, and an 18-tool stdio MCP server with zero background daemons, no accounts, and no API keys.
+        </p>
+        <div class="cta-row">
+          <a class="btn primary" href="https://github.com/NakliTechie/ntkg">View on GitHub</a>
+          <a class="btn" href="https://crates.io/crates/ntkg">crates.io (v0.12.0)</a>
+          <a class="btn" href="https://github.com/NakliTechie/ntkg/releases">Prebuilt binaries</a>
+        </div>
+
+        <div class="metrics">
+          <div class="metric">
+            <strong>1.21 ms</strong>
+            <span>100K scoped vector p50 (Hit@1 100%)</span>
+          </div>
+          <div class="metric">
+            <strong>3.6 MB</strong>
+            <span>Single static Rust binary</span>
+          </div>
+          <div class="metric">
+            <strong>224 tests</strong>
+            <span>CI green on Linux, macOS, Windows</span>
+          </div>
+          <div class="metric">
+            <strong>0</strong>
+            <span>External servers or API keys</span>
+          </div>
+        </div>
+      </div>
+
+      <section id="install">
+        <h2>Install &amp; first query</h2>
+        <div class="copyable">
+          <span class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-install" aria-label="Copy cargo install command">Copy</button>
+            <span class="tip" role="status"></span>
+          </span>
+          <pre tabindex="0"><code id="cmd-install">cargo install ntkg
+ntkg eval</code></pre>
+        </div>
+
+        <div class="copyable">
+          <span class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-quickstart" aria-label="Copy quickstart commands">Copy</button>
+            <span class="tip" role="status"></span>
+          </span>
+          <pre tabindex="0"><code id="cmd-quickstart">ntkg --db office.sqlite alias --alias pto --canonical "annual leave" --scope company
+ntkg --db office.sqlite insert --id hr-2025 --scope company --category hr \
+  --subject-key annual_leave --title "Annual leave (2025)" \
+  --body "Full-time staff get 18 days annual leave." --effective-from 2025-01-01
+ntkg --db office.sqlite retrieve "How many PTO days?" --as-of 2026-04-15 --context-only</code></pre>
+        </div>
+
+        <div class="copyable">
+          <span class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-crate" aria-label="Copy Cargo.toml dependency">Copy</button>
+            <span class="tip" role="status"></span>
+          </span>
+          <pre tabindex="0"><code id="cmd-crate"># Default embedded Rust crate
+ntkg = "0.12"
+
+# Share an existing rusqlite 0.43 / SQLCipher connection via Ntkg::from_connection(conn)
+ntkg = { version = "0.12", default-features = false }</code></pre>
+        </div>
+      </section>
+
+      <section id="benchmarks">
+        <h2>Measured performance (128-dim Cosine, scoped bi-temporal queries, Apple Silicon)</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Scale</th>
+              <th>Engine</th>
+              <th class="num">Warm p50</th>
+              <th class="num">Warm p95</th>
+              <th class="num">Disk</th>
+              <th class="num">Hit@1</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>10K facts</td>
+              <td><code>ntkg</code> 1-bit BQ + <code>i8</code> rescore</td>
+              <td class="num">0.99 ms</td>
+              <td class="num">2.11 ms</td>
+              <td class="num">5.46 MB</td>
+              <td class="num">200 / 200</td>
+            </tr>
+            <tr>
+              <td>10K facts</td>
+              <td><code>qdrant-edge 0.9.0</code> (HNSW)</td>
+              <td class="num">6.46 ms</td>
+              <td class="num">9.85 ms</td>
+              <td class="num">130.03 MB</td>
+              <td class="num">—</td>
+            </tr>
+            <tr>
+              <td>100K facts</td>
+              <td><code>ntkg</code> 1-bit BQ + <code>i8</code> rescore</td>
+              <td class="num">1.21 ms</td>
+              <td class="num">2.72 ms</td>
+              <td class="num">55.21 MB</td>
+              <td class="num">100 / 100</td>
+            </tr>
+            <tr>
+              <td>100K facts</td>
+              <td><code>qdrant-edge 0.9.0</code> (HNSW)</td>
+              <td class="num">1.56 ms</td>
+              <td class="num">2.53 ms</td>
+              <td class="num">316.03 MB</td>
+              <td class="num">—</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="capabilities">
+        <h2>Built for deterministic agent memory</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>True bi-temporal history</h3>
+            <p>Separate valid time (<code>effective_from</code> / <code>retired_at</code>) and transaction time (<code>recorded_at</code> / <code>approved_at</code>) on facts, edges, and aliases, with idempotent <code>revert_to</code> and <code>diff</code>.</p>
+          </div>
+          <div class="card">
+            <h3>Verbatim quote &amp; scope gates</h3>
+            <p>SHA-256 source documents reject unverified quotes fail-closed. Scopes (<code>company</code>, <code>dept:*</code>, <code>user:*</code>, <code>room:*</code>) are enforced across FTS5, vectors, 1–3 hop walks, and locked MCP sessions.</p>
+          </div>
+          <div class="card">
+            <h3>1-bit BQ + <code>i8</code> hybrid search</h3>
+            <p>64-bit <code>POPCNT</code> Hamming scan over a lazy, write-invalidated cache followed by exact <code>i8</code> rescoring and 3-way RRF fusion with graph-propagated embeddings.</p>
+          </div>
+          <div class="card">
+            <h3>Draft governance</h3>
+            <p>Review agent-written drafts with <code>update_pending</code>, <code>approve_in_place</code>, <code>reject_at</code>, and single-item answerability checks before facts ever enter retrieval.</p>
+          </div>
+          <div class="card">
+            <h3>LLM prompt-cache friendly</h3>
+            <p>Export a byte-stable SHA-256 <code>&lt;ntkg_base&gt;</code> prefix paired with append-only <code>&lt;ntkg_delta&gt;</code> updates so server-side LLM prompt caches stay warm across turns.</p>
+          </div>
+          <div class="card">
+            <h3>Interoperable &amp; sovereign</h3>
+            <p>JSONL, OKF v0.3, zero-dep RDF-Turtle, <code>.gitignore</code>-aware Markdown/Obsidian ingestion, offline single-file HTML explorer, and <code>ntkg doctor --fix</code>.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <span>Part of the <a href="https://naklitechie.com">NakliTechie</a> portfolio · Apache-2.0</span>
+      <span>
+        <a href="https://github.com/NakliTechie/ntkg">GitHub</a> ·
+        <a href="https://crates.io/crates/ntkg">crates.io</a> ·
+        <a href="https://github.com/NakliTechie/ntkg/releases">Releases</a>
+      </span>
+    </footer>
+  </div>
+
+  <script>
+    const timers = new WeakMap();
+    let lastMessage = '';
+
+    function report(button, ok) {
+      const tip = button.nextElementSibling;
+      clearTimeout(timers.get(button));
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      let message = ok ? 'Copied' : 'Copy failed';
+      if (message === lastMessage) message += '\u00A0';
+      lastMessage = message;
+      tip.textContent = '';
+      void button.offsetWidth;
+      button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+      requestAnimationFrame(() => { tip.textContent = message; });
+      timers.set(button, setTimeout(() => {
+        button.removeAttribute('data-copied');
+        button.removeAttribute('data-failed');
+        tip.textContent = '';
+      }, 2000));
+    }
+
+    async function copy(button, target) {
+      const text = target.innerText.trim();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        report(button, true);
+      } catch {
+        report(button, false);
+      }
+    }
+
+    if ('CommandEvent' in window) {
+      document.addEventListener('command', (event) => {
+        if (event.command === '--copy') copy(event.source, event.target);
+      }, true);
+    } else {
+      document.addEventListener('click', (event) => {
+        if (event.defaultPrevented) return;
+        const button = event.target.closest('button[command="--copy"]');
+        if (!button) return;
+        const target = document.getElementById(button.getAttribute('commandfor'));
+        if (target) copy(button, target);
+      });
+    }
+  </script>
+</body>
+</html>
