@@ -18,6 +18,7 @@ pub mod extract;
 pub mod html;
 pub mod manifest;
 pub mod markdown;
+pub mod multi;
 pub mod rdf;
 #[cfg(feature = "http-adapters")]
 pub mod rerank;
@@ -36,20 +37,22 @@ pub use error::{classify_error, ErrorCode, NtkgError};
 pub use html::HtmlExportReport;
 pub use manifest::{manifest, TOOL_NAMES};
 pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
+pub use multi::NtkgSet;
 pub use rdf::{TtlExportReport, TtlImportReport};
 pub use types::{
-    AnswerableReport, ApproveOutcome, CallerContext, CategoryRule, ConflictGroup, ConflictPolicy,
-    ConflictQueueReport, DetailLevel, DiffReport, DoctorReport, ExtractIngestReport, FactStatus,
-    GoldenCase, GoldenFailure, GoldenReport, GraphEmbedReport, HistoryReport, ImportReport,
-    InsertOutcome, ItemDetail, ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult,
-    MemoryAlias, MemoryEdge, MemoryItem, MergeOutcome, NewMemoryItem, PromoteOutcome, PromptDelta,
-    PromptPrefix, PurgeAuditEntry, PurgeReport,
-    RejectOutcome, RelatedHit, RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions,
-    RevertReport, SemanticReranker, SourceDoc, SourceRecord, SourceTrust, StagedNote, StoreStats,
+    AnswerableReport, ApproveOutcome, AttachedGraphInfo, CallerContext, CategoryRule,
+    ConflictGroup, ConflictPolicy, ConflictQueueReport, DetailLevel, DiffReport, DoctorReport,
+    EntityTrend, ExtractIngestReport, FactSalience, FactStatus, GoldenCase, GoldenFailure,
+    GoldenReport, GraphEmbedReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail,
+    ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem,
+    MergeOutcome, MultiRetrievalHit, MultiRetrievalResult, NewMemoryItem, PromoteOutcome,
+    PromptDelta, PromptPrefix, PurgeAuditEntry, PurgeReport, RejectOutcome, RelatedHit,
+    RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport, SemanticReranker,
+    ShareOutcome, SourceDoc, SourceRecord, SourceTrust, StagedNote, StoreStats, TrendDirection,
 };
 
 /// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 
 const CONTROL: &[&str] = &[
     "<|", "|>", "<think>", "</think>", "<start_of_turn>", "<end_of_turn>",
@@ -623,6 +626,7 @@ impl Ntkg {
         let aliases_deleted =
             tx.execute("DELETE FROM memory_aliases WHERE scope = ?1", params![sc])?;
         let _ = tx.execute("DELETE FROM memory_staging WHERE scope = ?1", params![sc])?;
+        let _ = tx.execute("DELETE FROM memory_mentions WHERE scope = ?1", params![sc])?;
 
         // Delete source documents ONLY if no remaining item or edge still cites them.
         let mut sources_deleted = 0usize;
@@ -1217,6 +1221,17 @@ impl Ntkg {
             CREATE INDEX IF NOT EXISTS idx_staging_scope_distilled
                 ON memory_staging(scope, distilled, recorded_at);
 
+            CREATE TABLE IF NOT EXISTS memory_mentions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity TEXT NOT NULL,
+                entity_lower TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                mentioned_at TEXT NOT NULL,
+                source_item_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_mentions_scope_entity_time
+                ON memory_mentions(scope, entity_lower, mentioned_at);
+
             CREATE TABLE IF NOT EXISTS memory_purge_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 scope TEXT NOT NULL,
@@ -1297,6 +1312,22 @@ impl Ntkg {
         if !cols.contains("approved_at") {
             self.conn
                 .execute("ALTER TABLE memory_items ADD COLUMN approved_at TEXT", [])?;
+        }
+        if !cols.contains("importance") {
+            self.conn.execute(
+                "ALTER TABLE memory_items ADD COLUMN importance REAL NOT NULL DEFAULT 1.0",
+                [],
+            )?;
+        }
+        if !cols.contains("last_confirmed_at") {
+            self.conn
+                .execute("ALTER TABLE memory_items ADD COLUMN last_confirmed_at TEXT", [])?;
+        }
+        if !cols.contains("decay_half_life_days") {
+            self.conn.execute(
+                "ALTER TABLE memory_items ADD COLUMN decay_half_life_days REAL",
+                [],
+            )?;
         }
 
         // Additive 1-bit Binary Quantization (`bq`) column for existing embedding tables.
@@ -1425,6 +1456,25 @@ impl Ntkg {
     /// `source_quote` writes referencing `doc_id` are mechanically verified against `content`.
     /// Idempotent when `sha256` matches; fails closed with `ErrorCode::Conflict` if `doc_id`
     /// already exists with different content (use `add_source_with_replace(..., true)` to overwrite).
+    /// Fetch a registered `memory_sources` document by `doc_id`, if present.
+    pub fn get_source(&self, doc_id: &str) -> Result<Option<SourceRecord>> {
+        let doc_id = sanitize_id(doc_id, "doc_id")?;
+        self.conn
+            .query_row(
+                "SELECT doc_id, content, recorded_at FROM memory_sources WHERE doc_id = ?1",
+                params![doc_id],
+                |r| {
+                    Ok(SourceRecord {
+                        doc_id: r.get(0)?,
+                        content: r.get(1)?,
+                        recorded_at: r.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn add_source(
         &self,
         doc_id: &str,
@@ -3988,20 +4038,7 @@ impl Ntkg {
         }
 
         if opts.boost_salience {
-            let mut acc_stmt = self
-                .conn
-                .prepare_cached("SELECT access_count FROM memory_items WHERE id = ?1")?;
-            for h in &mut hits {
-                let ac: i64 = acc_stmt
-                    .query_row(params![&h.item.id], |r| r.get(0))
-                    .unwrap_or(0);
-                if ac > 0 {
-                    // FTS5 bm25 is negative (more negative = better match).
-                    let factor = 1.0 + 0.15 * (1.0 + ac as f64).ln();
-                    h.bm25 *= factor;
-                }
-            }
-            hits.sort_by(|a, b| a.bm25.partial_cmp(&b.bm25).unwrap_or(std::cmp::Ordering::Equal));
+            self.apply_salience_boost(&mut hits, &as_of, opts.decay_half_life_days)?;
         }
 
         if let Some(rr) = reranker {
@@ -4594,6 +4631,283 @@ impl Ntkg {
         })
     }
 
+    /// Refresh a fact's `last_confirmed_at` timestamp (resetting temporal decay without creating
+    /// a new version) and optionally update its `importance` weight (`>= 0.0`, finite).
+    pub fn confirm_fact(
+        &self,
+        id: &str,
+        confirmed_at: Option<&str>,
+        importance: Option<f64>,
+    ) -> Result<FactSalience> {
+        let id = sanitize_id(id, "id")?;
+        let ts = match confirmed_at {
+            Some(raw) => validate_record_time(raw, "confirmed_at")?,
+            None => utc_now_rfc3339(),
+        };
+        if let Some(imp) = importance {
+            if !imp.is_finite() || imp < 0.0 {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    "importance must be a finite non-negative number",
+                    "Pass importance >= 0.0 (e.g. 1.0 default, 2.0–5.0 high priority).",
+                )
+                .into());
+            }
+        }
+        let changed = if let Some(imp) = importance {
+            self.conn.execute(
+                "UPDATE memory_items SET last_confirmed_at = ?1, importance = ?2 WHERE id = ?3",
+                params![ts, imp, id],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE memory_items SET last_confirmed_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )?
+        };
+        if changed == 0 {
+            return Err(NtkgError::new(
+                ErrorCode::NotFound,
+                format!("fact \"{id}\" not found"),
+                "Provide an existing fact ID to confirm.",
+            )
+            .into());
+        }
+        self.fact_salience(&id)
+    }
+
+    /// Set a fact's `importance` weight (`>= 0.0`) and optional per-fact decay half-life in days
+    /// (`Some(0.0)` pins the fact with zero temporal decay, e.g. for deterministic reminders).
+    pub fn set_fact_salience(
+        &self,
+        id: &str,
+        importance: f64,
+        half_life_days: Option<f64>,
+    ) -> Result<FactSalience> {
+        let id = sanitize_id(id, "id")?;
+        if !importance.is_finite() || importance < 0.0 {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                "importance must be a finite non-negative number",
+                "Pass importance >= 0.0.",
+            )
+            .into());
+        }
+        if let Some(hl) = half_life_days {
+            if !hl.is_finite() || hl < 0.0 {
+                return Err(NtkgError::new(
+                    ErrorCode::ValidationError,
+                    "decay_half_life_days must be a finite non-negative number",
+                    "Pass >= 0.0 (0.0 pins the fact with zero decay).",
+                )
+                .into());
+            }
+        }
+        let changed = self.conn.execute(
+            "UPDATE memory_items SET importance = ?1, decay_half_life_days = ?2 WHERE id = ?3",
+            params![importance, half_life_days, id],
+        )?;
+        if changed == 0 {
+            return Err(NtkgError::new(
+                ErrorCode::NotFound,
+                format!("fact \"{id}\" not found"),
+                "Provide an existing fact ID.",
+            )
+            .into());
+        }
+        self.fact_salience(&id)
+    }
+
+    /// Read stored temporal-salience metadata for a fact.
+    pub fn fact_salience(&self, id: &str) -> Result<FactSalience> {
+        let id = sanitize_id(id, "id")?;
+        self.conn
+            .query_row(
+                "SELECT importance, last_confirmed_at, decay_half_life_days
+                   FROM memory_items WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(FactSalience {
+                        item_id: id.clone(),
+                        importance: r.get(0)?,
+                        last_confirmed_at: r.get(1)?,
+                        decay_half_life_days: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or_else(|| {
+                NtkgError::new(
+                    ErrorCode::NotFound,
+                    format!("fact \"{id}\" not found"),
+                    "Provide an existing fact ID.",
+                )
+                .into()
+            })
+    }
+
+    /// Record an entity mention (person, project, topic) for sliding-window interest tracking.
+    pub fn record_mention(
+        &self,
+        entity: &str,
+        scope: &str,
+        mentioned_at: Option<&str>,
+        source_item_id: Option<&str>,
+    ) -> Result<i64> {
+        let entity = sanitize(entity, "entity")?;
+        let sc = normalize_scope(scope)?;
+        let ts = match mentioned_at {
+            Some(raw) => validate_record_time(raw, "mentioned_at")?,
+            None => utc_now_rfc3339(),
+        };
+        let src_id = match source_item_id {
+            Some(s) if !s.trim().is_empty() => Some(sanitize_id(s, "source_item_id")?),
+            _ => None,
+        };
+        self.conn.execute(
+            "INSERT INTO memory_mentions (entity, entity_lower, scope, mentioned_at, source_item_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![entity, entity.to_lowercase(), sc, ts, src_id],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Compute sliding-window mention trends across `scopes` at `as_of`:
+    /// compares mentions in `[as_of - window_days, as_of]` against `[as_of - 2*window_days, as_of - window_days)`.
+    pub fn entity_trends(
+        &self,
+        scopes: &[String],
+        as_of: &str,
+        window_days: u32,
+        limit: usize,
+    ) -> Result<Vec<EntityTrend>> {
+        let as_of_day = validate_date(as_of, "as_of")?;
+        let win = window_days.clamp(1, 3650) as i64;
+        let cap = limit.clamp(1, MAX_BOUNDED_LIMIT);
+        let mut norm_scopes: Vec<String> = Vec::new();
+        if scopes.is_empty() {
+            norm_scopes.push("company".to_string());
+        } else {
+            for s in scopes {
+                let ns = normalize_scope(s)?;
+                if !norm_scopes.contains(&ns) {
+                    norm_scopes.push(ns);
+                }
+            }
+        }
+        let scopes_json = serde_json::to_string(&norm_scopes)?;
+        let cur_days = civil_to_days(&as_of_day).unwrap_or(0);
+        let recent_start = days_to_iso_date(cur_days - win);
+        let prev_start = days_to_iso_date(cur_days - 2 * win);
+        let as_of_upper = format!("{as_of_day}T23:59:59Z");
+
+        let mut stmt = self.conn.prepare(
+            "SELECT entity, entity_lower, scope, mentioned_at
+               FROM memory_mentions
+              WHERE scope IN (SELECT value FROM json_each(?1))
+                AND mentioned_at >= ?2
+                AND mentioned_at <= ?3
+              ORDER BY mentioned_at ASC",
+        )?;
+        let mut acc: HashMap<(String, String), (String, usize, usize, String)> = HashMap::new();
+        let mut rows = stmt.query(params![scopes_json, prev_start, as_of_upper])?;
+        while let Some(r) = rows.next()? {
+            let entity: String = r.get(0)?;
+            let entity_lower: String = r.get(1)?;
+            let scope: String = r.get(2)?;
+            let ts: String = r.get(3)?;
+            let entry = acc
+                .entry((scope, entity_lower))
+                .or_insert_with(|| (entity.clone(), 0, 0, ts.clone()));
+            entry.0 = entity;
+            if ts > entry.3 {
+                entry.3 = ts.clone();
+            }
+            if ts.as_str() >= recent_start.as_str() {
+                entry.1 += 1;
+            } else {
+                entry.2 += 1;
+            }
+        }
+
+        let mut out: Vec<EntityTrend> = acc
+            .into_iter()
+            .map(|((scope, _), (entity, recent_count, previous_count, last_mentioned_at))| {
+                let delta = recent_count as i64 - previous_count as i64;
+                let trend = if delta > 0 {
+                    TrendDirection::Rising
+                } else if delta < 0 {
+                    TrendDirection::Fading
+                } else {
+                    TrendDirection::Steady
+                };
+                EntityTrend {
+                    entity,
+                    scope,
+                    recent_count,
+                    previous_count,
+                    delta,
+                    trend,
+                    last_mentioned_at,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.recent_count
+                .cmp(&a.recent_count)
+                .then_with(|| b.delta.cmp(&a.delta))
+                .then_with(|| a.entity.cmp(&b.entity))
+        });
+        out.truncate(cap);
+        Ok(out)
+    }
+
+    fn apply_salience_boost(
+        &self,
+        hits: &mut [RetrievalHit],
+        as_of: &str,
+        default_half_life: Option<f64>,
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT access_count, importance, COALESCE(last_confirmed_at, approved_at, recorded_at),
+                    decay_half_life_days
+               FROM memory_items WHERE id = ?1",
+        )?;
+        for h in hits.iter_mut() {
+            let (ac, imp, confirmed, row_hl): (i64, f64, String, Option<f64>) = stmt
+                .query_row(params![&h.item.id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .unwrap_or((0, 1.0, h.item.recorded_at.clone(), None));
+            let access_factor = if ac > 0 {
+                1.0 + 0.15 * (1.0 + ac as f64).ln()
+            } else {
+                1.0
+            };
+            let hl = row_hl.or(default_half_life);
+            let freshness = match hl {
+                Some(half) if half.is_finite() && half > 0.0 => {
+                    let age = days_between_dates(&confirmed, as_of).max(0.0);
+                    0.5_f64.powf(age / half)
+                }
+                _ => 1.0,
+            };
+            let importance_weight = if imp.is_finite() && imp >= 0.0 {
+                imp.max(0.01)
+            } else {
+                1.0
+            };
+            h.bm25 *= access_factor * importance_weight * freshness;
+        }
+        hits.sort_by(|a, b| {
+            a.bm25
+                .partial_cmp(&b.bm25)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.item.id.cmp(&b.item.id))
+        });
+        Ok(())
+    }
+
     /// Return `(id, title, body)` for active items that do not yet have an embedding for `model`.
     pub fn list_unembedded_active(&self, model: &str) -> Result<Vec<(String, String, String)>> {
         let model = sanitize(model, "model")?;
@@ -4976,6 +5290,7 @@ impl Ntkg {
             track_access: false,
             require_single_item_coverage: false,
             boost_salience: opts.boost_salience,
+            decay_half_life_days: opts.decay_half_life_days,
             max_context_chars: None,
         };
         let mut res = self.retrieve_with_options(
@@ -5071,6 +5386,9 @@ impl Ntkg {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.item.id.cmp(&b.item.id))
         });
+        if opts.boost_salience && !fused.is_empty() {
+            self.apply_salience_boost(&mut fused, &as_of_v, opts.decay_half_life_days)?;
+        }
         fused.truncate(limit);
 
         res.answerable = !fused.is_empty();
@@ -5638,6 +5956,7 @@ impl Ntkg {
                         detail,
                         track_access,
                         boost_salience,
+                        decay_half_life_days: args.get("decay_half_life_days").and_then(Value::as_f64),
                         require_single_item_coverage: args.get("require_single_item_coverage").and_then(Value::as_bool).unwrap_or(false),
                         max_context_chars,
                     },
@@ -6189,6 +6508,46 @@ fn utc_now_rfc3339() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+pub(crate) fn apply_context_budget_pub(ctx: String, max_chars: Option<usize>) -> String {
+    apply_context_budget(ctx, max_chars)
+}
+
+fn civil_to_days(iso_prefix: &str) -> Option<i64> {
+    if iso_prefix.len() < 10 {
+        return None;
+    }
+    let y: i64 = iso_prefix[0..4].parse().ok()?;
+    let m: i64 = iso_prefix[5..7].parse().ok()?;
+    let d: i64 = iso_prefix[8..10].parse().ok()?;
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn days_to_iso_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn days_between_dates(from_ts: &str, to_ts: &str) -> f64 {
+    match (civil_to_days(from_ts), civil_to_days(to_ts)) {
+        (Some(a), Some(b)) => (b - a) as f64,
+        _ => 0.0,
+    }
 }
 
 fn apply_context_budget(ctx: String, max_chars: Option<usize>) -> String {

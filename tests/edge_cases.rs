@@ -3883,6 +3883,7 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         detail: ntkg::DetailLevel::Summary,
         track_access: true,
         boost_salience: false,
+        decay_half_life_days: None,
         max_context_chars: Some(40),
     };
     for bad_q in [&[f32::NAN, 1.0][..], &[0.0, 0.0][..]] {
@@ -4440,4 +4441,234 @@ fn plain_approval_records_decision_after_pending_edits_and_newer_conflicts() {
     assert_eq!(s.diff(&decision, &decision).unwrap().total_added, 1);
     assert!(!s.retrieve_bitemporal("corrected", CallerContext::default(), "2000-02-01",
         Some("2000-01-04"), 0, 5, None).unwrap().answerable);
+}
+
+#[test]
+fn e149_temporal_salience_importance_decay_and_entity_trends() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+
+    // Insert three identically matching facts with different confirmation dates, importance, and pinning.
+    let mut old_fact = item(
+        "pref-old",
+        "company",
+        "ops",
+        None,
+        "Coffee preference",
+        "Prefers espresso roast daily.",
+        "2026-01-01",
+    );
+    old_fact.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.insert(&old_fact).unwrap();
+
+    let mut fresh_fact = item(
+        "pref-fresh",
+        "company",
+        "ops",
+        None,
+        "Coffee preference",
+        "Prefers espresso roast daily.",
+        "2026-01-01",
+    );
+    fresh_fact.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.insert(&fresh_fact).unwrap();
+    s.confirm_fact("pref-fresh", Some("2026-05-25T10:00:00Z"), Some(2.5))
+        .unwrap();
+
+    // Pinned deterministic reminder (half_life = 0.0 -> never decays even when old).
+    let mut pinned = item(
+        "pref-pinned",
+        "company",
+        "ops",
+        None,
+        "Coffee preference",
+        "Prefers espresso roast daily.",
+        "2026-01-01",
+    );
+    pinned.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.insert(&pinned).unwrap();
+    s.set_fact_salience("pref-pinned", 4.0, Some(0.0)).unwrap();
+
+    // Retrieve with temporal salience decay (half-life 30 days) on 2026-06-01:
+    // pref-pinned (4.0 * 1.0 = 4.0) > pref-fresh (2.5 * ~0.85 = 2.13) > pref-old (1.0 * ~0.03 = 0.03)
+    let res = s
+        .retrieve_with_options(
+            "espresso roast coffee",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            0,
+            5,
+            None,
+            ntkg::RetrieveOptions {
+                boost_salience: true,
+                decay_half_life_days: Some(30.0),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(res.hits.len(), 3);
+    assert_eq!(res.hits[0].item.id, "pref-pinned");
+    assert_eq!(res.hits[1].item.id, "pref-fresh");
+    assert_eq!(res.hits[2].item.id, "pref-old");
+
+    // Validation guards
+    assert!(s.confirm_fact("missing-id", None, None).is_err());
+    assert!(s.set_fact_salience("pref-old", -1.0, None).is_err());
+    assert!(s.set_fact_salience("pref-old", f64::NAN, None).is_err());
+    assert!(s.set_fact_salience("pref-old", 1.0, Some(-5.0)).is_err());
+
+    // Sliding-window entity trends (window = 30 days at 2026-06-01 -> recent: May 2..Jun 1, prev: Apr 2..May 1).
+    // "Apollo" rising (1 prev -> 3 recent), "Legacy" fading (2 prev -> 0 recent), "Vikram" steady (1 -> 1).
+    s.record_mention("Apollo", "dept:eng", Some("2026-04-10T09:00:00Z"), None).unwrap();
+    s.record_mention("Apollo", "dept:eng", Some("2026-05-10T09:00:00Z"), None).unwrap();
+    s.record_mention("Apollo", "dept:eng", Some("2026-05-15T09:00:00Z"), None).unwrap();
+    s.record_mention("Apollo", "dept:eng", Some("2026-05-20T09:00:00Z"), None).unwrap();
+
+    s.record_mention("Legacy", "dept:eng", Some("2026-04-05T09:00:00Z"), None).unwrap();
+    s.record_mention("Legacy", "dept:eng", Some("2026-04-18T09:00:00Z"), None).unwrap();
+
+    s.record_mention("Vikram", "dept:eng", Some("2026-04-12T09:00:00Z"), None).unwrap();
+    s.record_mention("Vikram", "dept:eng", Some("2026-05-12T09:00:00Z"), None).unwrap();
+
+    let trends = s
+        .entity_trends(&["dept:eng".into()], "2026-06-01", 30, 10)
+        .unwrap();
+    assert_eq!(trends.len(), 3);
+    assert_eq!(trends[0].entity, "Apollo");
+    assert_eq!(trends[0].recent_count, 3);
+    assert_eq!(trends[0].previous_count, 1);
+    assert_eq!(trends[0].trend, ntkg::TrendDirection::Rising);
+
+    let vikram = trends.iter().find(|t| t.entity == "Vikram").unwrap();
+    assert_eq!(vikram.trend, ntkg::TrendDirection::Steady);
+    let legacy = trends.iter().find(|t| t.entity == "Legacy").unwrap();
+    assert_eq!(legacy.trend, ntkg::TrendDirection::Fading);
+
+    // purge_scope must also clear memory_mentions for that scope.
+    s.purge_scope("dept:eng").unwrap();
+    assert!(s
+        .entity_trends(&["dept:eng".into()], "2026-06-01", 30, 10)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn e150_multi_graph_attach_isolation_and_explicit_share() {
+    let dir = TempDir::new("e150-multi-attach");
+    let personal_db = dir.db("personal.sqlite");
+    let company_db = dir.db("company.sqlite");
+    let project_db = dir.db("project.sqlite");
+
+    {
+        let p = Ntkg::open(&personal_db).unwrap();
+        p.add_source("p-note", "Alice prefers morning standups at 9am.", "2026-01-01")
+            .unwrap();
+        let mut pf = item(
+            "p-standup",
+            "user:alice",
+            "prefs",
+            None,
+            "Standup preference",
+            "Alice prefers morning standups at 9am.",
+            "2026-01-01",
+        );
+        pf.source_doc_id = Some("p-note".into());
+        pf.source_quote = Some("morning standups at 9am".into());
+        p.insert(&pf).unwrap();
+
+        let c = Ntkg::open(&company_db).unwrap();
+        c.insert(&item(
+            "c-standup",
+            "company",
+            "ops",
+            None,
+            "Company standup",
+            "Engineering standups run at 10am IST.",
+            "2026-01-01",
+        ))
+        .unwrap();
+
+        let pr = Ntkg::open(&project_db).unwrap();
+        pr.insert(&item(
+            "pr-standup",
+            "project:apollo",
+            "ops",
+            None,
+            "Apollo standup",
+            "Apollo daily standups happen on Tuesdays.",
+            "2026-01-01",
+        ))
+        .unwrap();
+    }
+
+    // Attach 3 independent graphs in-place without copying or merging.
+    let mut set = ntkg::NtkgSet::new();
+    set.attach_path("personal", &personal_db, false).unwrap();
+    set.attach_path("company", &company_db, true).unwrap();
+    set.attach_path("apollo", &project_db, false).unwrap();
+    assert_eq!(set.list_graphs().unwrap().len(), 3);
+
+    // Query all 3 graphs simultaneously with per-graph CallerContexts.
+    let apollo_scopes = vec!["project:apollo".to_string()];
+    let mut callers = std::collections::HashMap::new();
+    callers.insert(
+        "personal".to_string(),
+        CallerContext {
+            user: Some("alice"),
+            ..CallerContext::default()
+        },
+    );
+    callers.insert("company".to_string(), CallerContext::default());
+    callers.insert(
+        "apollo".to_string(),
+        CallerContext {
+            scopes: &apollo_scopes,
+            ..CallerContext::default()
+        },
+    );
+
+    let res = set
+        .retrieve_all(
+            "standups",
+            &callers,
+            "2026-06-01",
+            None,
+            0,
+            10,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(res.answerable);
+    assert_eq!(res.hits.len(), 3);
+    let graphs: Vec<&str> = res.hits.iter().map(|h| h.graph.as_str()).collect();
+    assert!(graphs.contains(&"personal"));
+    assert!(graphs.contains(&"company"));
+    assert!(graphs.contains(&"apollo"));
+    assert!(res.prompt_context.contains("[personal:p-standup]"));
+    assert!(res.prompt_context.contains("[company:c-standup]"));
+    assert!(res.prompt_context.contains("[apollo:pr-standup]"));
+
+    // Read-only graph rejects share_fact.
+    assert!(set
+        .share_fact("company", "c-standup", "personal", "user:alice", "2026-06-01", "alice", None)
+        .is_err());
+
+    // Explicit share from personal -> writable company copies fact + source doc cleanly.
+    let shared = set
+        .share_fact(
+            "personal",
+            "p-standup",
+            "company",
+            "dept:eng",
+            "2026-06-01",
+            "alice",
+            Some("shared-alice-standup"),
+        )
+        .unwrap();
+    assert_eq!(shared.to_id, "shared-alice-standup");
+    assert!(shared.source_doc_copied);
+
+    // Verify personal graph is still completely isolated (1 item) and company now has 2 items.
+    assert_eq!(set.get("personal").unwrap().stats().unwrap().active_items, 1);
+    assert_eq!(set.get("company").unwrap().stats().unwrap().active_items, 2);
 }

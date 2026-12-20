@@ -346,6 +346,9 @@ pub struct RetrieveOptions {
     pub detail: DetailLevel,
     pub track_access: bool,
     pub boost_salience: bool,
+    /// Optional default decay half-life in days when `boost_salience` is enabled (per-fact
+    /// `decay_half_life_days` overrides this; `0.0` pins a fact with zero decay).
+    pub decay_half_life_days: Option<f64>,
     /// Optional character budget for `prompt_context` (truncates cleanly on UTF-8 boundaries).
     pub max_context_chars: Option<usize>,
 }
@@ -578,6 +581,74 @@ pub struct DoctorReport {
     pub orphan_embeddings: usize,
     pub invalid_byte_ranges: usize,
     pub warnings: Vec<String>,
+}
+
+/// Direction of an entity's mention velocity across two adjacent sliding windows.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrendDirection {
+    Rising,
+    Steady,
+    Fading,
+}
+
+/// Sliding-window mention velocity for an entity (person, project, topic).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntityTrend {
+    pub entity: String,
+    pub scope: String,
+    pub recent_count: usize,
+    pub previous_count: usize,
+    pub delta: i64,
+    pub trend: TrendDirection,
+    pub last_mentioned_at: String,
+}
+
+/// Stored temporal-salience metadata for a fact.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FactSalience {
+    pub item_id: String,
+    pub importance: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decay_half_life_days: Option<f64>,
+}
+
+/// Summary metadata for one graph attached to an `NtkgSet`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachedGraphInfo {
+    pub alias: String,
+    pub writable: bool,
+    pub active_items: usize,
+}
+
+/// One retrieval hit tagged with the alias of the attached graph that owns it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultiRetrievalHit {
+    pub graph: String,
+    pub item: MemoryItem,
+    pub bm25: f64,
+}
+
+/// Combined read-only retrieval view across multiple attached `Ntkg` graphs (zero merging).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MultiRetrievalResult {
+    pub answerable: bool,
+    pub graphs_queried: Vec<String>,
+    pub hits: Vec<MultiRetrievalHit>,
+    pub prompt_context: String,
+}
+
+/// Outcome of explicitly sharing a fact from one attached graph to another.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShareOutcome {
+    pub from_graph: String,
+    pub from_id: String,
+    pub to_graph: String,
+    pub to_id: String,
+    pub to_scope: String,
+    pub source_doc_copied: bool,
 }
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.

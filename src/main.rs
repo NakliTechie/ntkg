@@ -238,6 +238,10 @@ enum Cmd {
         #[arg(long)] track_access: bool,
         #[arg(long)] require_single_item_coverage: bool,
         #[arg(long)] boost_salience: bool,
+        /// Optional decay half-life in days when `--boost-salience` is enabled.
+        #[arg(long)] decay_half_life_days: Option<f64>,
+        /// Attach additional read-only SQLite graphs (`<alias>=<path>`, repeatable).
+        #[arg(long = "attach")] attach: Vec<String>,
         #[arg(long)] max_context_chars: Option<usize>,
         #[arg(long)] context_only: bool,
     },
@@ -367,6 +371,36 @@ enum Cmd {
     Doctor {
         /// Automatically backfill NULL BQ blobs and prune orphan embedding rows.
         #[arg(long)] fix: bool,
+    },
+    /// Refresh a fact's `last_confirmed_at` timestamp and optional importance / decay half-life.
+    Confirm {
+        #[arg(long)] id: String,
+        #[arg(long)] confirmed_at: Option<String>,
+        #[arg(long)] importance: Option<f64>,
+        #[arg(long)] half_life_days: Option<f64>,
+    },
+    /// Record an entity mention (person, project, topic) for sliding-window interest tracking.
+    Mention {
+        #[arg(long)] entity: String,
+        #[arg(long, default_value = "company")] scope: String,
+        #[arg(long)] mentioned_at: Option<String>,
+        #[arg(long)] source_item_id: Option<String>,
+    },
+    /// Compute sliding-window entity mention trends (rising, steady, fading).
+    Trends {
+        #[arg(long = "scope")] scopes: Vec<String>,
+        #[arg(long, default_value = "2099-12-31")] as_of: String,
+        #[arg(long, default_value_t = 30)] window_days: u32,
+        #[arg(long, default_value_t = 20)] limit: usize,
+    },
+    /// Explicitly share one active fact from `--db` into another SQLite graph file (`--to-db`).
+    Share {
+        #[arg(long)] id: String,
+        #[arg(long)] to_db: PathBuf,
+        #[arg(long)] to_scope: String,
+        #[arg(long)] shared_at: String,
+        #[arg(long)] by: String,
+        #[arg(long)] new_id: Option<String>,
     },
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp {
@@ -1419,34 +1453,72 @@ fn run(cli: Cli) -> Result<()> {
             track_access,
             require_single_item_coverage,
             boost_salience,
+            decay_half_life_days,
+            attach,
             max_context_chars,
             context_only,
         } => {
-            let res = store.retrieve_with_options(
-                &query,
-                CallerContext {
-                    team: team.as_deref(),
-                    user: user.as_deref(),
-                    category: category.as_deref(),
-                    scopes: &scopes,
-                },
-                &as_of,
-                known_as_of.as_deref(),
-                max_hops,
-                limit,
-                None,
-                RetrieveOptions {
-                    detail: detail.into(),
-                    track_access,
-                    require_single_item_coverage,
-                    boost_salience,
-                    max_context_chars,
-                },
-            )?;
-            if context_only {
-                println!("{}", res.prompt_context);
+            let opts = RetrieveOptions {
+                detail: detail.into(),
+                track_access,
+                require_single_item_coverage,
+                boost_salience,
+                decay_half_life_days,
+                max_context_chars,
+            };
+            let ctx = CallerContext {
+                team: team.as_deref(),
+                user: user.as_deref(),
+                category: category.as_deref(),
+                scopes: &scopes,
+            };
+            if attach.is_empty() {
+                let res = store.retrieve_with_options(
+                    &query,
+                    ctx,
+                    &as_of,
+                    known_as_of.as_deref(),
+                    max_hops,
+                    limit,
+                    None,
+                    opts,
+                )?;
+                if context_only {
+                    println!("{}", res.prompt_context);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
             } else {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                let mut set = ntkg::NtkgSet::new();
+                set.attach("primary", store, false)?;
+                let mut callers = std::collections::HashMap::new();
+                callers.insert("primary".to_string(), ctx.clone());
+                for spec in &attach {
+                    let Some((alias, path)) = spec.split_once('=') else {
+                        return Err(ntkg::NtkgError::new(
+                            ntkg::ErrorCode::ValidationError,
+                            format!("invalid --attach \"{spec}\""),
+                            "Pass `--attach <alias>=<path.sqlite>`.",
+                        )
+                        .into());
+                    };
+                    set.attach_path(alias, std::path::Path::new(path), false)?;
+                    callers.insert(alias.trim().to_ascii_lowercase(), ctx.clone());
+                }
+                let res = set.retrieve_all(
+                    &query,
+                    &callers,
+                    &as_of,
+                    known_as_of.as_deref(),
+                    max_hops,
+                    limit,
+                    opts,
+                )?;
+                if context_only {
+                    println!("{}", res.prompt_context);
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
             }
         }
         Cmd::CheckAnswerable {
@@ -1707,6 +1779,67 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Doctor { fix } => {
             let rep = store.doctor(fix)?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Cmd::Confirm {
+            id,
+            confirmed_at,
+            importance,
+            half_life_days,
+        } => {
+            if let Some(hl) = half_life_days {
+                let imp = match importance {
+                    Some(v) => v,
+                    None => store.fact_salience(&id)?.importance,
+                };
+                store.set_fact_salience(&id, imp, Some(hl))?;
+            }
+            let sal = store.confirm_fact(&id, confirmed_at.as_deref(), importance)?;
+            println!("{}", serde_json::to_string_pretty(&sal)?);
+        }
+        Cmd::Mention {
+            entity,
+            scope,
+            mentioned_at,
+            source_item_id,
+        } => {
+            let row_id = store.record_mention(
+                &entity,
+                &scope,
+                mentioned_at.as_deref(),
+                source_item_id.as_deref(),
+            )?;
+            println!("{}", json!({ "ok": true, "id": row_id }));
+        }
+        Cmd::Trends {
+            scopes,
+            as_of,
+            window_days,
+            limit,
+        } => {
+            let trends = store.entity_trends(&scopes, &as_of, window_days, limit)?;
+            println!("{}", serde_json::to_string_pretty(&trends)?);
+        }
+        Cmd::Share {
+            id,
+            to_db,
+            to_scope,
+            shared_at,
+            by,
+            new_id,
+        } => {
+            let mut set = ntkg::NtkgSet::new();
+            set.attach("source", store, false)?;
+            set.attach_path("target", &to_db, true)?;
+            let out = set.share_fact(
+                "source",
+                &id,
+                "target",
+                &to_scope,
+                &shared_at,
+                &by,
+                new_id.as_deref(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::Mcp {
             lock_team,
