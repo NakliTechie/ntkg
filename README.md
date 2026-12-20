@@ -6,14 +6,14 @@
 </p>
 
 <p align="center">
-  <img alt="version 0.11.0" src="https://img.shields.io/badge/release-v0.11.0-0f172a?style=flat-square"/>
+  <img alt="version 0.12.0" src="https://img.shields.io/badge/release-v0.12.0-0f172a?style=flat-square"/>
   <img alt="license Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0f172a?style=flat-square"/>
   <img alt="single binary 3.6 MB" src="https://img.shields.io/badge/binary-3.6%20MB-0f172a?style=flat-square"/>
   <img alt="no account required" src="https://img.shields.io/badge/account-none-0f172a?style=flat-square"/>
 </p>
 
 <p align="center">
-  <img src="marketing/social.png" alt="ntkg summary card showing a 3.0 MB Rust binary, millisecond queries over SQLite and FTS5, and 18 stdio MCP tools"/>
+  <img src="marketing/social.png" alt="ntkg summary card showing a single-file Rust binary, millisecond bi-temporal queries over SQLite and FTS5, 1-bit BQ vectors, and 18 stdio MCP tools"/>
 </p>
 
 ## Install
@@ -22,9 +22,9 @@
 |---|---|
 | crates.io CLI | `cargo install ntkg` |
 | Prebuilt binary | Download macOS, Linux, or Windows archives + `SHA256SUMS.txt` from [GitHub Releases](https://github.com/NakliTechie/ntkg/releases) |
-| Rust crate (default) | `ntkg = "0.10"` |
-| Embed with custom SQLite / SQLCipher | `ntkg = { version = "0.10", default-features = false }` + `Ntkg::from_connection(conn)` |
-| Optional embeddings / LLM extract | `ntkg = { version = "0.10", features = ["http-adapters", "llm-extract"] }` |
+| Rust crate (default) | `ntkg = "0.12"` |
+| Embed with custom SQLite / SQLCipher | `ntkg = { version = "0.12", default-features = false }` + `Ntkg::from_connection(conn)` |
+| Optional embeddings / LLM extract | `ntkg = { version = "0.12", features = ["http-adapters", "llm-extract"] }` |
 
 Run `ntkg` against any `.sqlite` path; it initializes the schema automatically, writes facts with valid and transaction dates, and serves the same 18 operations over CLI or stdio MCP. Point an MCP client at `ntkg --db office.sqlite mcp` (or generate ready-to-drop config with `ntkg init-hooks claude|cursor|codex`), or run your first write and query:
 
@@ -99,7 +99,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo run --release -- eval
 ```
 
-The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 219 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, 1-bit BQ + `i8` graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
+The gate refuses invalid calendar dates, comma-containing IDs, chat-template control tokens, unverified quotes against registered sources, stale `expected_active_id` writes, newer `PRAGMA user_version` databases, invalid MCP `conflict_policy` strings, and CLI/MCP manifest drift. CI runs all 224 tests (including `proptest` stateful bi-temporal + `VACUUM` fuzzing, `eval_golden`, `snapshot_to`, `purge_scope`, `revert_to`, 1-bit BQ + `i8` graph embeddings, RDF-Turtle, HTML export, and concurrent CAS) and the 37-fact / 20-case `ntkg eval` on Linux, macOS, and Windows.
 
 ## License
 
