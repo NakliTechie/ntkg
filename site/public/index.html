@@ -353,7 +353,7 @@
     <header>
       <div class="brand">
         <a class="wordmark" href="/">ntkg</a>
-        <span class="badge">v0.12.0 · Apache-2.0 · Rust</span>
+        <span class="badge">v0.14.0 · Apache-2.0 · Rust</span>
       </div>
       <nav aria-label="Primary">
         <a href="#install">Install</a>
@@ -372,7 +372,7 @@
         </p>
         <div class="cta-row">
           <a class="btn primary" href="https://github.com/NakliTechie/ntkg">View on GitHub</a>
-          <a class="btn" href="https://crates.io/crates/ntkg">crates.io (v0.12.0)</a>
+          <a class="btn" href="https://crates.io/crates/ntkg">crates.io (v0.14.0)</a>
           <a class="btn" href="https://github.com/NakliTechie/ntkg/releases">Prebuilt binaries</a>
         </div>
 
@@ -386,7 +386,7 @@
             <span>Single static Rust binary</span>
           </div>
           <div class="metric">
-            <strong>224 tests</strong>
+            <strong>228 tests</strong>
             <span>CI green on Linux, macOS, Windows</span>
           </div>
           <div class="metric">
@@ -425,10 +425,10 @@ ntkg --db office.sqlite retrieve "How many PTO days?" --as-of 2026-04-15 --conte
             <span class="tip" role="status"></span>
           </span>
           <pre tabindex="0"><code id="cmd-crate"># Default embedded Rust crate
-ntkg = "0.12"
+ntkg = "0.14"
 
 # Share an existing rusqlite 0.43 / SQLCipher connection via Ntkg::from_connection(conn)
-ntkg = { version = "0.12", default-features = false }</code></pre>
+ntkg = { version = "0.14", default-features = false }</code></pre>
         </div>
       </section>
 
@@ -502,12 +502,12 @@ ntkg = { version = "0.12", default-features = false }</code></pre>
             <p>Review agent-written drafts with <code>update_pending</code>, <code>approve_in_place</code>, <code>reject_at</code>, and single-item answerability checks before facts ever enter retrieval.</p>
           </div>
           <div class="card">
-            <h3>LLM prompt-cache friendly</h3>
-            <p>Export a byte-stable SHA-256 <code>&lt;ntkg_base&gt;</code> prefix paired with append-only <code>&lt;ntkg_delta&gt;</code> updates so server-side LLM prompt caches stay warm across turns.</p>
+            <h3>Temporal salience &amp; multi-graph</h3>
+            <p>Per-fact <code>importance</code>, <code>last_confirmed_at</code> half-life decay, sliding-window entity trends (<code>Rising</code>/<code>Fading</code>), and <code>NtkgSet</code> attaching N independent SQLite/SQLCipher graphs with explicit <code>share_fact</code>.</p>
           </div>
           <div class="card">
-            <h3>Interoperable &amp; sovereign</h3>
-            <p>JSONL, OKF v0.3, zero-dep RDF-Turtle, <code>.gitignore</code>-aware Markdown/Obsidian ingestion, offline single-file HTML explorer, and <code>ntkg doctor --fix</code>.</p>
+            <h3>Blast-radius &amp; typed evidence</h3>
+            <p>Dry-run <code>preview</code> before approve/revert/purge, zero-LLM <code>EvidenceKind</code> (<code>fact</code> / <code>inference</code> / <code>uncertain</code> / <code>abstain</code>), offline character-trigram typo fallback, and <code>ntkg doctor --fix</code>.</p>
           </div>
         </div>
       </section>

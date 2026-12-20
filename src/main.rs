@@ -240,6 +240,8 @@ enum Cmd {
         #[arg(long)] boost_salience: bool,
         /// Optional decay half-life in days when `--boost-salience` is enabled.
         #[arg(long)] decay_half_life_days: Option<f64>,
+        /// Enable offline character-trigram typo-tolerant fallback when FTS5 finds zero hits.
+        #[arg(long)] trigram_fallback: bool,
         /// Attach additional read-only SQLite graphs (`<alias>=<path>`, repeatable).
         #[arg(long = "attach")] attach: Vec<String>,
         #[arg(long)] max_context_chars: Option<usize>,
@@ -401,6 +403,16 @@ enum Cmd {
         #[arg(long)] shared_at: String,
         #[arg(long)] by: String,
         #[arg(long)] new_id: Option<String>,
+    },
+    /// Dry-run blast-radius preview before approving a pending draft, reverting, or purging a scope.
+    Preview {
+        /// Preview approving a pending draft ID.
+        #[arg(long)] approve: Option<String>,
+        #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+        /// Preview reverting to a `known_as_of` checkpoint.
+        #[arg(long)] revert_to: Option<String>,
+        /// Preview hard-purging a scope.
+        #[arg(long)] purge_scope: Option<String>,
     },
     /// Run stdio JSON-RPC 2.0 MCP server over the SQLite file.
     Mcp {
@@ -1454,6 +1466,7 @@ fn run(cli: Cli) -> Result<()> {
             require_single_item_coverage,
             boost_salience,
             decay_half_life_days,
+            trigram_fallback,
             attach,
             max_context_chars,
             context_only,
@@ -1464,6 +1477,7 @@ fn run(cli: Cli) -> Result<()> {
                 require_single_item_coverage,
                 boost_salience,
                 decay_half_life_days,
+                trigram_fallback,
                 max_context_chars,
             };
             let ctx = CallerContext {
@@ -1840,6 +1854,28 @@ fn run(cli: Cli) -> Result<()> {
                 new_id.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Cmd::Preview {
+            approve,
+            conflict_policy,
+            revert_to,
+            purge_scope,
+        } => {
+            let rep = if let Some(id) = approve {
+                store.preview_approve(&id, conflict_policy.into())?
+            } else if let Some(ts) = revert_to {
+                store.preview_revert_to(&ts)?
+            } else if let Some(sc) = purge_scope {
+                store.preview_purge_scope(&sc)?
+            } else {
+                return Err(ntkg::NtkgError::new(
+                    ntkg::ErrorCode::ValidationError,
+                    "pass one of --approve <id>, --revert-to <ts>, or --purge-scope <scope>",
+                    "Specify which mutation to preview.",
+                )
+                .into());
+            };
+            println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Mcp {
             lock_team,

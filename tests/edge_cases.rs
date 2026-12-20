@@ -3884,6 +3884,7 @@ fn e141_audit_regressions_h1_to_h5_and_backfill_bq() {
         track_access: true,
         boost_salience: false,
         decay_half_life_days: None,
+        trigram_fallback: false,
         max_context_chars: Some(40),
     };
     for bad_q in [&[f32::NAN, 1.0][..], &[0.0, 0.0][..]] {
@@ -4671,4 +4672,157 @@ fn e150_multi_graph_attach_isolation_and_explicit_share() {
     // Verify personal graph is still completely isolated (1 item) and company now has 2 items.
     assert_eq!(set.get("personal").unwrap().stats().unwrap().active_items, 1);
     assert_eq!(set.get("company").unwrap().stats().unwrap().active_items, 2);
+}
+
+#[test]
+fn e151_blast_radius_previews_and_evidence_contract() {
+    let mut s = Ntkg::open_in_memory().unwrap();
+    let mut f1 = item("br-1", "company", "hr", Some("pto"), "PTO Policy", "20 days annual leave.", "2026-01-01");
+    f1.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.insert(&f1).unwrap();
+
+    // Direct single-hop match with no conflict -> EvidenceKind::Fact
+    let r_fact = s
+        .retrieve("annual leave", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(r_fact.evidence, ntkg::EvidenceKind::Fact);
+
+    // Unanswerable -> EvidenceKind::Abstain
+    let r_abs = s
+        .retrieve("quantum teleportation", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(r_abs.evidence, ntkg::EvidenceKind::Abstain);
+
+    // Multi-hop related node -> EvidenceKind::Inference
+    let mut f2 = item("br-2", "company", "hr", None, "Carryover", "Unused days expire Dec 31.", "2026-01-01");
+    f2.recorded_at = Some("2026-01-01T00:00:00Z".into());
+    s.insert(&f2).unwrap();
+    s.add_edge(&edge("br-1", "related_to", "br-2", "2026-01-01", None))
+        .unwrap();
+    let r_inf = s
+        .retrieve_bitemporal("annual leave", CallerContext::default(), "2026-06-01", None, 1, 5, None)
+        .unwrap();
+    assert_eq!(r_inf.evidence, ntkg::EvidenceKind::Inference);
+
+    // Pending draft colliding on subject_key `pto` -> preview_approve detects conflict without mutating!
+    let mut draft = item("br-draft", "company", "hr", Some("pto"), "PTO Draft", "25 days annual leave.", "2026-02-01");
+    draft.recorded_at = Some("2026-02-01T00:00:00Z".into());
+    s.insert_with_governance(
+        &draft,
+        ConflictPolicy::Warn,
+        None,
+        ntkg::FactStatus::Pending,
+        ntkg::SourceTrust::ExternalExtract,
+    )
+    .unwrap();
+    let prev_app = s
+        .preview_approve("br-draft", ConflictPolicy::AutoSupersede)
+        .unwrap();
+    assert_eq!(prev_app.conflicts_detected, vec!["br-1".to_string()]);
+    assert_eq!(prev_app.items_affected, 2);
+    // Dry-run must not mutate status
+    assert_eq!(s.get("br-draft").unwrap().item.status, ntkg::FactStatus::Pending);
+
+    // Approve with Warn -> active contradiction on `pto` -> EvidenceKind::Uncertain
+    s.approve("br-draft", ConflictPolicy::Warn, None).unwrap();
+    let r_unc = s
+        .retrieve("annual leave", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert_eq!(r_unc.evidence, ntkg::EvidenceKind::Uncertain);
+
+    // preview_revert_to and preview_purge_scope report accurate dry-run counts without mutating.
+    let prev_rev = s.preview_revert_to("2026-01-15T00:00:00Z").unwrap();
+    assert!(prev_rev.items_affected >= 1);
+    let prev_purge = s.preview_purge_scope("company").unwrap();
+    assert_eq!(prev_purge.items_affected, 3);
+    assert_eq!(prev_purge.edges_affected, 1);
+    assert_eq!(s.stats().unwrap().active_items, 3);
+}
+
+#[test]
+fn e152_trigram_fallback_multimodel_pk_and_post_rrf_hops() {
+    let s = Ntkg::open_in_memory().unwrap();
+    s.insert(&item(
+        "tg-1",
+        "company",
+        "ops",
+        None,
+        "Kubernetes deployment",
+        "Deployments roll out via canary pods.",
+        "2026-01-01",
+    ))
+    .unwrap();
+    s.insert(&item(
+        "tg-2",
+        "company",
+        "ops",
+        None,
+        "Rollback runbook",
+        "Run kubectl rollout undo on failure.",
+        "2026-01-01",
+    ))
+    .unwrap();
+    s.add_edge(&edge("tg-1", "has_runbook", "tg-2", "2026-01-01", None))
+        .unwrap();
+
+    // Typo query misses FTS5 by default, succeeds with `trigram_fallback: true`.
+    let miss = s
+        .retrieve("Kubernetees deploymnt", CallerContext::default(), "2026-06-01", 5)
+        .unwrap();
+    assert!(!miss.answerable);
+    let hit = s
+        .retrieve_with_options(
+            "Kubernetees deploymnt",
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            1,
+            5,
+            None,
+            ntkg::RetrieveOptions {
+                trigram_fallback: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(hit.answerable);
+    assert_eq!(hit.hits[0].item.id, "tg-1");
+
+    // Multi-model PK: two different models with identical dimension (4) coexist on the same item_id!
+    s.set_embedding("tg-1", "model-a", &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    s.set_embedding("tg-1", "model-b", &[0.0, 1.0, 0.0, 0.0]).unwrap();
+
+    // Querying model-b with [0,1,0,0] finds tg-1 AND post-RRF traversal expands tg-2 even with no lexical match!
+    let hyb = s
+        .retrieve_hybrid_for_model(
+            "zznomatch",
+            Some(&[0.0, 1.0, 0.0, 0.0]),
+            Some("model-b"),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            1,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(hyb.hits[0].item.id, "tg-1");
+    assert_eq!(hyb.related.len(), 1, "post-RRF traversal must expand vector-only hit tg-1 -> tg-2");
+    assert_eq!(hyb.related[0].item.id, "tg-2");
+
+    // Querying model-a with [0,1,0,0] must NOT match model-b's vector!
+    let wrong_model = s
+        .retrieve_hybrid_for_model(
+            "zznomatch",
+            Some(&[0.0, 1.0, 0.0, 0.0]),
+            Some("model-a"),
+            CallerContext::default(),
+            "2026-06-01",
+            None,
+            1,
+            5,
+            ntkg::RetrieveOptions::default(),
+        )
+        .unwrap();
+    assert!(wrong_model.hits.is_empty());
 }

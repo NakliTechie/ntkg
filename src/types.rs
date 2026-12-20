@@ -192,9 +192,26 @@ pub struct RelatedHit {
     pub item: MemoryItem,
 }
 
+/// Zero-LLM typed evidence contract classifying how well the retrieved facts support the query.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    /// Direct active match covering all query terms with no active contradiction on the top hit.
+    Fact,
+    /// Answerable via multi-hop graph traversal (`related` items present) or synthesized context.
+    Inference,
+    /// Answerable with partial term coverage (`missing_terms` non-empty) or an active contradiction.
+    Uncertain,
+    /// No matching evidence found — caller must abstain and not invent an answer.
+    #[default]
+    Abstain,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RetrievalResult {
     pub answerable: bool,
+    #[serde(default)]
+    pub evidence: EvidenceKind,
     pub query_terms: Vec<String>,
     pub missing_terms: Vec<String>,
     pub expanded_aliases: Vec<(String, String)>,
@@ -349,6 +366,9 @@ pub struct RetrieveOptions {
     /// Optional default decay half-life in days when `boost_salience` is enabled (per-fact
     /// `decay_half_life_days` overrides this; `0.0` pins a fact with zero decay).
     pub decay_half_life_days: Option<f64>,
+    /// Opt-in offline character-trigram fallback when FTS5 finds zero hits (handles typos and
+    /// spelling variants without any vector DB or external model).
+    pub trigram_fallback: bool,
     /// Optional character budget for `prompt_context` (truncates cleanly on UTF-8 boundaries).
     pub max_context_chars: Option<usize>,
 }
@@ -649,6 +669,20 @@ pub struct ShareOutcome {
     pub to_id: String,
     pub to_scope: String,
     pub source_doc_copied: bool,
+}
+
+/// Dry-run blast-radius preview before committing a mutation (`approve`, `revert_to`, `purge_scope`).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlastRadiusReport {
+    pub operation: String,
+    pub target: String,
+    pub items_affected: usize,
+    pub edges_affected: usize,
+    pub aliases_affected: usize,
+    pub embeddings_affected: usize,
+    pub conflicts_detected: Vec<String>,
+    pub affected_ids: Vec<String>,
+    pub summary: String,
 }
 
 /// Optional Tier-3 (`max`) semantic fallback/reranker hook.

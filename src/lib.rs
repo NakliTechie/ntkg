@@ -40,19 +40,20 @@ pub use markdown::{IngestMdReport, OkfExportReport, OkfImportReport};
 pub use multi::NtkgSet;
 pub use rdf::{TtlExportReport, TtlImportReport};
 pub use types::{
-    AnswerableReport, ApproveOutcome, AttachedGraphInfo, CallerContext, CategoryRule,
-    ConflictGroup, ConflictPolicy, ConflictQueueReport, DetailLevel, DiffReport, DoctorReport,
-    EntityTrend, ExtractIngestReport, FactSalience, FactStatus, GoldenCase, GoldenFailure,
-    GoldenReport, GraphEmbedReport, HistoryReport, ImportReport, InsertOutcome, ItemDetail,
-    ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult, MemoryAlias, MemoryEdge, MemoryItem,
-    MergeOutcome, MultiRetrievalHit, MultiRetrievalResult, NewMemoryItem, PromoteOutcome,
-    PromptDelta, PromptPrefix, PurgeAuditEntry, PurgeReport, RejectOutcome, RelatedHit,
-    RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions, RevertReport, SemanticReranker,
-    ShareOutcome, SourceDoc, SourceRecord, SourceTrust, StagedNote, StoreStats, TrendDirection,
+    AnswerableReport, ApproveOutcome, AttachedGraphInfo, BlastRadiusReport, CallerContext,
+    CategoryRule, ConflictGroup, ConflictPolicy, ConflictQueueReport, DetailLevel, DiffReport,
+    DoctorReport, EntityTrend, EvidenceKind, ExtractIngestReport, FactSalience, FactStatus,
+    GoldenCase, GoldenFailure, GoldenReport, GraphEmbedReport, HistoryReport, ImportReport,
+    InsertOutcome, ItemDetail, ItemEdits, ItemFilter, JsonlItem, JsonlRecord, ListResult,
+    MemoryAlias, MemoryEdge, MemoryItem, MergeOutcome, MultiRetrievalHit, MultiRetrievalResult,
+    NewMemoryItem, PromoteOutcome, PromptDelta, PromptPrefix, PurgeAuditEntry, PurgeReport,
+    RejectOutcome, RelatedHit, RetireOutcome, RetrievalHit, RetrievalResult, RetrieveOptions,
+    RevertReport, SemanticReranker, ShareOutcome, SourceDoc, SourceRecord, SourceTrust, StagedNote,
+    StoreStats, TrendDirection,
 };
 
 /// Current SQLite `PRAGMA user_version` schema version written by `ntkg`.
-pub const SCHEMA_VERSION: i32 = 10;
+pub const SCHEMA_VERSION: i32 = 11;
 
 const CONTROL: &[&str] = &[
     "<|", "|>", "<think>", "</think>", "<start_of_turn>", "<end_of_turn>",
@@ -92,15 +93,18 @@ struct BqTableCache {
     data_version: i64,
     total_changes: u64,
     stride: usize,
+    approx_bytes: usize,
     scopes: HashMap<String, u32>,
     categories: HashMap<String, u32>,
     meta: Vec<BqRowMeta>,
     bq_bytes: Vec<u8>,
 }
 
+type BqCacheKey = (&'static str, i64, Option<String>);
+
 pub struct Ntkg {
     conn: Connection,
-    bq_cache: std::cell::RefCell<HashMap<(&'static str, i64), BqTableCache>>,
+    bq_cache: std::cell::RefCell<HashMap<BqCacheKey, BqTableCache>>,
 }
 
 fn sanitize(text: &str, field: &str) -> Result<String> {
@@ -1184,21 +1188,23 @@ impl Ntkg {
             );
 
             CREATE TABLE IF NOT EXISTS memory_embeddings (
-                item_id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
                 model TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 scale REAL NOT NULL,
                 vec BLOB NOT NULL,
-                bq BLOB
+                bq BLOB,
+                PRIMARY KEY (item_id, model)
             );
 
             CREATE TABLE IF NOT EXISTS memory_graph_embeddings (
-                item_id TEXT PRIMARY KEY,
+                item_id TEXT NOT NULL,
                 model TEXT NOT NULL,
                 dim INTEGER NOT NULL,
                 scale REAL NOT NULL,
                 vec BLOB NOT NULL,
-                bq BLOB
+                bq BLOB,
+                PRIMARY KEY (item_id, model)
             );
 
             CREATE TABLE IF NOT EXISTS memory_category_rules (
@@ -1330,18 +1336,43 @@ impl Ntkg {
             )?;
         }
 
-        // Additive 1-bit Binary Quantization (`bq`) column for existing embedding tables.
+        // Additive 1-bit Binary Quantization (`bq`) column + composite PK `(item_id, model)` migration.
         for tbl in ["memory_embeddings", "memory_graph_embeddings"] {
             let mut has_bq = false;
-            let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
-            for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
-                if row? == "bq" {
-                    has_bq = true;
+            let mut pk_cols = 0usize;
+            {
+                let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({tbl})"))?;
+                for row in stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))? {
+                    let (name, pk) = row?;
+                    if name == "bq" {
+                        has_bq = true;
+                    }
+                    if pk > 0 {
+                        pk_cols += 1;
+                    }
                 }
             }
             if !has_bq {
                 self.conn
                     .execute(&format!("ALTER TABLE {tbl} ADD COLUMN bq BLOB"), [])?;
+            }
+            if pk_cols == 1 {
+                let tmp = format!("{tbl}_v11_new");
+                self.conn.execute_batch(&format!(
+                    "CREATE TABLE {tmp} (
+                        item_id TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        dim INTEGER NOT NULL,
+                        scale REAL NOT NULL,
+                        vec BLOB NOT NULL,
+                        bq BLOB,
+                        PRIMARY KEY (item_id, model)
+                    );
+                    INSERT INTO {tmp} (item_id, model, dim, scale, vec, bq)
+                    SELECT item_id, model, dim, scale, vec, bq FROM {tbl};
+                    DROP TABLE {tbl};
+                    ALTER TABLE {tmp} RENAME TO {tbl};"
+                ))?;
             }
         }
 
@@ -4031,6 +4062,24 @@ impl Ntkg {
             run_fts(&fts_or_query, limit - hits.len(), &mut hits, &mut hit_ids)?;
         }
 
+        let mut used_trigram_fallback = false;
+        if hits.is_empty() && opts.trigram_fallback {
+            hits = self.trigram_fallback_search(
+                query,
+                &scopes_json,
+                &as_of,
+                &known,
+                cat_filter.as_deref(),
+                limit,
+            )?;
+            if !hits.is_empty() {
+                used_trigram_fallback = true;
+                for h in &hits {
+                    hit_ids.insert(h.item.id.clone());
+                }
+            }
+        }
+
         if hits.is_empty() {
             let mut er = empty_result(fts_terms.clone(), raw_terms, expanded_aliases, &as_of);
             er.prompt_context = apply_context_budget(er.prompt_context, opts.max_context_chars);
@@ -4104,7 +4153,8 @@ impl Ntkg {
                 missing_terms.push(t.clone());
             }
         }
-        if !check_terms.is_empty()
+        if !used_trigram_fallback
+            && !check_terms.is_empty()
             && missing_terms.len() * 2 > check_terms.len()
             && (expanded_aliases.is_empty() || missing_terms.len() >= 2)
         {
@@ -4198,8 +4248,10 @@ impl Ntkg {
             format_prompt_context(&hits, &related, &missing_terms, &as_of, opts.detail),
             opts.max_context_chars,
         );
+        let evidence = self.classify_evidence(true, &hits, &related, &missing_terms);
         Ok(RetrievalResult {
             answerable: true,
+            evidence,
             query_terms: fts_terms,
             missing_terms,
             expanded_aliases,
@@ -4268,10 +4320,10 @@ impl Ntkg {
             )
             .into());
         }
-        // Drop any stale graph-propagated vector for this item until `propagate_embeddings` runs again.
+        // Drop any stale graph-propagated vector for this (item, model) until `propagate_embeddings` runs again.
         self.conn.execute(
-            "DELETE FROM memory_graph_embeddings WHERE item_id = ?1",
-            params![item_id],
+            "DELETE FROM memory_graph_embeddings WHERE item_id = ?1 AND model = ?2",
+            params![item_id, model],
         )?;
         Ok(())
     }
@@ -4283,22 +4335,27 @@ impl Ntkg {
         self.conn.execute_batch("SAVEPOINT backfill_bq_sp")?;
         let res = (|| -> Result<usize> {
             for tbl in ["memory_embeddings", "memory_graph_embeddings"] {
-                let select_sql = format!("SELECT item_id, vec FROM {tbl} WHERE bq IS NULL");
-                let update_sql = format!("UPDATE {tbl} SET bq = ?1 WHERE item_id = ?2");
-                let mut rows_to_fix: Vec<(String, Vec<u8>)> = Vec::new();
+                let select_sql = format!("SELECT item_id, model, vec FROM {tbl} WHERE bq IS NULL");
+                let update_sql =
+                    format!("UPDATE {tbl} SET bq = ?1 WHERE item_id = ?2 AND model = ?3");
+                let mut rows_to_fix: Vec<(String, String, Vec<u8>)> = Vec::new();
                 {
                     let mut stmt = self.conn.prepare(&select_sql)?;
                     for r in stmt.query_map([], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Vec<u8>>(2)?,
+                        ))
                     })? {
                         rows_to_fix.push(r?);
                     }
                 }
                 if !rows_to_fix.is_empty() {
                     let mut upd = self.conn.prepare(&update_sql)?;
-                    for (id, qvec) in rows_to_fix {
+                    for (id, model, qvec) in rows_to_fix {
                         let bq = pack_bq_from_i8(&qvec);
-                        updated += upd.execute(params![bq, id])?;
+                        updated += upd.execute(params![bq, id, model])?;
                     }
                 }
             }
@@ -5247,6 +5304,35 @@ impl Ntkg {
         limit: usize,
         opts: RetrieveOptions,
     ) -> Result<RetrievalResult> {
+        self.retrieve_hybrid_for_model(
+            query,
+            query_embedding,
+            None,
+            caller,
+            as_of,
+            known_as_of,
+            max_hops,
+            limit,
+            opts,
+        )
+    }
+
+    /// Hybrid bi-temporal retrieval scoped to an optional embedding `model` name (preventing
+    /// equal-dimensional embeddings from unrelated models from competing). Runs multi-hop graph
+    /// traversal AFTER RRF fusion so vector-only hits also receive graph expansion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn retrieve_hybrid_for_model(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        model: Option<&str>,
+        caller: CallerContext<'_>,
+        as_of: &str,
+        known_as_of: Option<&str>,
+        max_hops: usize,
+        limit: usize,
+        opts: RetrieveOptions,
+    ) -> Result<RetrievalResult> {
         let Some(qvec) = query_embedding else {
             return self.retrieve_with_options(
                 query,
@@ -5282,15 +5368,22 @@ impl Ntkg {
             Some(c) => Some(sanitize(c, "category")?.to_lowercase()),
             None => None,
         };
+        let model_filter: Option<String> = match model {
+            Some(m) => Some(sanitize(m, "model")?),
+            None => None,
+        };
         let limit = limit.clamp(1, 50);
+        let hops = max_hops.min(MAX_HOPS_CAP);
 
-        // 1. Run standard BM25 retrieval (always full detail first so RRF can inspect before trimming).
+        // 1. Run standard BM25 retrieval with `max_hops = 0` so multi-hop traversal runs once
+        // AFTER RRF fusion on the final selected hits (including vector-only hits).
         let base_opts = RetrieveOptions {
             detail: DetailLevel::Full,
             track_access: false,
             require_single_item_coverage: false,
             boost_salience: opts.boost_salience,
             decay_half_life_days: opts.decay_half_life_days,
+            trigram_fallback: opts.trigram_fallback,
             max_context_chars: None,
         };
         let mut res = self.retrieve_with_options(
@@ -5298,7 +5391,7 @@ impl Ntkg {
             caller.clone(),
             &as_of_v,
             known_as_of,
-            max_hops,
+            0,
             limit,
             None,
             base_opts,
@@ -5307,6 +5400,7 @@ impl Ntkg {
         // 2. Two-stage vector search: bounded top-K 1-bit BQ Hamming coarse scan (`POPCNT`)
         // followed by exact `i8` cosine rescoring + `MemoryItem` hydration on only the top candidates.
         if !qvec.iter().all(|x| x.is_finite()) {
+            res.related = self.traverse_related_for_hits(&res.hits, &scopes_json, &as_of_v, &known, hops)?;
             return self.finalize_hybrid_result(res, opts, &as_of_v, query);
         }
         let q_norm = qvec
@@ -5315,6 +5409,7 @@ impl Ntkg {
             .sum::<f64>()
             .sqrt();
         if !q_norm.is_finite() || q_norm <= 0.0 {
+            res.related = self.traverse_related_for_hits(&res.hits, &scopes_json, &as_of_v, &known, hops)?;
             return self.finalize_hybrid_result(res, opts, &as_of_v, query);
         }
         let q_bq = pack_bq(qvec);
@@ -5324,6 +5419,7 @@ impl Ntkg {
             qvec,
             &q_bq,
             q_norm,
+            model_filter.as_deref(),
             &allowed_scopes,
             &scopes_json,
             &as_of_v,
@@ -5340,6 +5436,7 @@ impl Ntkg {
                 qvec,
                 &q_bq,
                 q_norm,
+                model_filter.as_deref(),
                 &allowed_scopes,
                 &scopes_json,
                 &as_of_v,
@@ -5352,6 +5449,7 @@ impl Ntkg {
         };
 
         if vec_scored.is_empty() && gvec_scored.is_empty() {
+            res.related = self.traverse_related_for_hits(&res.hits, &scopes_json, &as_of_v, &known, hops)?;
             return self.finalize_hybrid_result(res, opts, &as_of_v, query);
         }
 
@@ -5393,7 +5491,84 @@ impl Ntkg {
 
         res.answerable = !fused.is_empty();
         res.hits = fused;
+        res.related = self.traverse_related_for_hits(&res.hits, &scopes_json, &as_of_v, &known, hops)?;
         self.finalize_hybrid_result(res, opts, &as_of_v, query)
+    }
+
+    fn traverse_related_for_hits(
+        &self,
+        hits: &[RetrievalHit],
+        scopes_json: &str,
+        as_of: &str,
+        known: &str,
+        hops: usize,
+    ) -> Result<Vec<RelatedHit>> {
+        let mut related = Vec::new();
+        if hops == 0 || hits.is_empty() {
+            return Ok(related);
+        }
+        let mut seen_rel: HashSet<String> = hits.iter().map(|h| h.item.id.clone()).collect();
+        let mut rstmt = self.conn.prepare_cached(
+            "WITH RECURSIVE walk(node_id, depth, rel_path, visited) AS (
+                SELECT ?1, 0, '', ',' || ?1 || ','
+                UNION ALL
+                SELECT e.to_id,
+                       w.depth + 1,
+                       CASE WHEN w.rel_path = '' THEN e.rel_type ELSE w.rel_path || ' -> ' || e.rel_type END,
+                       w.visited || e.to_id || ','
+                  FROM walk w
+                  JOIN memory_edges e ON e.from_id = w.node_id
+                  JOIN memory_items m ON m.id = e.to_id
+                 WHERE w.depth < ?5
+                   AND instr(w.visited, ',' || e.to_id || ',') = 0
+                   AND e.recorded_at <= ?3
+                   AND e.effective_from <= ?2
+                   AND (
+                       e.retired_at IS NULL
+                       OR e.retired_at > ?2
+                       OR (e.retired_recorded_at IS NOT NULL AND e.retired_recorded_at > ?3)
+                   )
+                   AND m.status = 'active'
+                   AND m.scope IN (SELECT value FROM json_each(?4))
+                   AND COALESCE(m.approved_at, m.recorded_at) <= ?3
+                   AND m.effective_from <= ?2
+                   AND (
+                       m.retired_at IS NULL
+                       OR m.retired_at > ?2
+                       OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?3)
+                   )
+            )
+            SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                   m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                   m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                   m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
+                   MIN(w.depth) AS min_depth, w.rel_path
+              FROM walk w
+              JOIN memory_items m ON m.id = w.node_id
+             WHERE w.depth > 0
+             GROUP BY m.id
+             ORDER BY min_depth ASC, m.id ASC
+             LIMIT 20",
+        )?;
+        for h in hits {
+            let rows = rstmt.query_map(
+                params![h.item.id, as_of, known, scopes_json, hops as i64],
+                |r| {
+                    Ok(RelatedHit {
+                        item: row_to_item(r)?,
+                        depth: r.get::<_, i64>(20)? as usize,
+                        rel_path: r.get(21)?,
+                    })
+                },
+            )?;
+            for r in rows {
+                let rh = r?;
+                if seen_rel.insert(rh.item.id.clone()) {
+                    related.push(rh);
+                }
+            }
+        }
+        Ok(related)
     }
 
     fn finalize_hybrid_result(
@@ -5412,6 +5587,7 @@ impl Ntkg {
             let ids: Vec<&str> = res.hits.iter().map(|h| h.item.id.as_str()).collect();
             self.bump_access_counts(as_of_v, &ids)?;
         }
+        res.evidence = self.classify_evidence(res.answerable, &res.hits, &res.related, &res.missing_terms);
         if opts.detail == DetailLevel::Summary {
             for h in &mut res.hits {
                 h.item.body.clear();
@@ -5437,6 +5613,267 @@ impl Ntkg {
             );
         }
         Ok(res)
+    }
+
+    fn classify_evidence(
+        &self,
+        answerable: bool,
+        hits: &[RetrievalHit],
+        related: &[RelatedHit],
+        missing_terms: &[String],
+    ) -> EvidenceKind {
+        if !answerable || hits.is_empty() {
+            return EvidenceKind::Abstain;
+        }
+        if !missing_terms.is_empty() {
+            return EvidenceKind::Uncertain;
+        }
+        // Check if the top hit has an active contradiction on its (scope, category, subject_key).
+        if let Some(ref sk) = hits[0].item.subject_key {
+            let cnt: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_items
+                      WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
+                        AND status = 'active' AND retired_at IS NULL",
+                    params![hits[0].item.scope, hits[0].item.category, sk],
+                    |r| r.get(0),
+                )
+                .unwrap_or(1);
+            if cnt > 1 {
+                return EvidenceKind::Uncertain;
+            }
+        }
+        if !related.is_empty() {
+            return EvidenceKind::Inference;
+        }
+        EvidenceKind::Fact
+    }
+
+    fn trigram_fallback_search(
+        &self,
+        query: &str,
+        scopes_json: &str,
+        as_of: &str,
+        known: &str,
+        cat_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RetrievalHit>> {
+        let q_grams = char_trigrams(query);
+        if q_grams.is_empty() {
+            return Ok(Vec::new());
+        }
+        const MAX_TRIGRAM_SCAN: i64 = 2000;
+        let sql = format!(
+            "SELECT {ITEM_COLS}
+               FROM memory_items
+              WHERE status = 'active'
+                AND scope IN (SELECT value FROM json_each(?1))
+                AND (?4 IS NULL OR category = ?4)
+                AND COALESCE(approved_at, recorded_at) <= ?3
+                AND effective_from <= ?2
+                AND (
+                    retired_at IS NULL
+                    OR retired_at > ?2
+                    OR (retired_recorded_at IS NOT NULL AND retired_recorded_at > ?3)
+                )
+              ORDER BY seq DESC
+              LIMIT ?5"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut scored: Vec<RetrievalHit> = Vec::new();
+        for row in stmt.query_map(
+            params![scopes_json, as_of, known, cat_filter, MAX_TRIGRAM_SCAN],
+            row_to_item,
+        )? {
+            let item = row?;
+            let title_score = trigram_dice(&q_grams, &char_trigrams(&item.title));
+            let body_score = trigram_dice(&q_grams, &char_trigrams(&item.body));
+            let score = (title_score * 1.25).max(body_score);
+            if score >= 0.28 {
+                scored.push(RetrievalHit {
+                    item,
+                    bm25: -score,
+                });
+            }
+        }
+        scored.sort_by(|a, b| {
+            a.bm25
+                .partial_cmp(&b.bm25)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.item.id.cmp(&b.item.id))
+        });
+        scored.truncate(limit);
+        Ok(scored)
+    }
+
+    /// Dry-run blast-radius preview for approving a `pending` draft (zero writes).
+    pub fn preview_approve(&self, id: &str, policy: ConflictPolicy) -> Result<BlastRadiusReport> {
+        let id = sanitize_id(id, "id")?;
+        let item = self.get(&id)?.item;
+        if item.status != FactStatus::Pending {
+            return Err(NtkgError::new(
+                ErrorCode::ValidationError,
+                format!("fact \"{id}\" is not pending (status: {})", item.status.as_str()),
+                "preview_approve applies only to pending drafts.",
+            )
+            .into());
+        }
+        let mut conflicts = Vec::new();
+        if let Some(ref sk) = item.subject_key {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM memory_items
+                  WHERE scope = ?1 AND category = ?2 AND subject_key = ?3
+                    AND status = 'active' AND retired_at IS NULL AND id != ?4
+                  ORDER BY id ASC",
+            )?;
+            for r in stmt.query_map(params![item.scope, item.category, sk, id], |r| {
+                r.get::<_, String>(0)
+            })? {
+                conflicts.push(r?);
+            }
+        }
+        let mut affected_ids = vec![id.clone()];
+        if policy == ConflictPolicy::AutoSupersede {
+            affected_ids.extend(conflicts.iter().cloned());
+        }
+        let items_affected = affected_ids.len();
+        let summary = format!(
+            "Approving \"{id}\" ({:?}) affects {items_affected} fact(s) and detects {} active conflict(s).",
+            policy,
+            conflicts.len()
+        );
+        Ok(BlastRadiusReport {
+            operation: "approve".to_string(),
+            target: id,
+            items_affected,
+            edges_affected: 0,
+            aliases_affected: 0,
+            embeddings_affected: 0,
+            conflicts_detected: conflicts,
+            affected_ids,
+            summary,
+        })
+    }
+
+    /// Dry-run blast-radius preview for `revert_to(known_as_of)` (zero writes).
+    pub fn preview_revert_to(&self, known_as_of: &str) -> Result<BlastRadiusReport> {
+        let target_known = expand_record_upper_bound(known_as_of, "known_as_of")?;
+        let mut to_retire: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM memory_items
+                  WHERE status = 'active' AND retired_at IS NULL
+                    AND COALESCE(approved_at, recorded_at) > ?1
+                  ORDER BY id ASC",
+            )?;
+            for r in stmt.query_map(params![target_known], |r| r.get::<_, String>(0))? {
+                to_retire.push(r?);
+            }
+        }
+        let mut to_reactivate: Vec<String> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM memory_items
+                  WHERE status = 'active'
+                    AND COALESCE(approved_at, recorded_at) <= ?1
+                    AND retired_at IS NOT NULL
+                    AND COALESCE(retired_recorded_at, retired_at) > ?1
+                  ORDER BY id ASC",
+            )?;
+            for r in stmt.query_map(params![target_known], |r| r.get::<_, String>(0))? {
+                to_reactivate.push(r?);
+            }
+        }
+        let edges_affected: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_edges
+              WHERE (recorded_at > ?1 AND retired_at IS NULL)
+                 OR (recorded_at <= ?1 AND retired_at IS NOT NULL AND COALESCE(retired_recorded_at, retired_at) > ?1)",
+            params![target_known],
+            |r| r.get(0),
+        )?;
+        let aliases_affected: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_aliases
+              WHERE (recorded_at > ?1 AND retired_at IS NULL)
+                 OR (recorded_at <= ?1 AND retired_at IS NOT NULL AND COALESCE(retired_recorded_at, retired_at) > ?1)",
+            params![target_known],
+            |r| r.get(0),
+        )?;
+        let mut affected_ids = to_retire.clone();
+        affected_ids.extend(to_reactivate.iter().cloned());
+        let items_affected = affected_ids.len();
+        let summary = format!(
+            "Reverting to {target_known} would retire {} fact(s), reactivate {} fact(s), touch {edges_affected} edge(s) and {aliases_affected} alias(es).",
+            to_retire.len(),
+            to_reactivate.len()
+        );
+        Ok(BlastRadiusReport {
+            operation: "revert_to".to_string(),
+            target: target_known,
+            items_affected,
+            edges_affected: edges_affected as usize,
+            aliases_affected: aliases_affected as usize,
+            embeddings_affected: to_reactivate.len(),
+            conflicts_detected: Vec::new(),
+            affected_ids,
+            summary,
+        })
+    }
+
+    /// Dry-run blast-radius preview for `purge_scope(scope)` (zero writes).
+    pub fn preview_purge_scope(&self, scope: &str) -> Result<BlastRadiusReport> {
+        let sc = normalize_scope(scope)?;
+        let mut affected_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM memory_items WHERE scope = ?1 ORDER BY id ASC LIMIT 200")?;
+            for r in stmt.query_map(params![sc], |r| r.get::<_, String>(0))? {
+                affected_ids.push(r?);
+            }
+        }
+        let items_affected: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_items WHERE scope = ?1",
+            params![sc],
+            |r| r.get(0),
+        )?;
+        let edges_affected: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_edges
+              WHERE from_id IN (SELECT id FROM memory_items WHERE scope = ?1)
+                 OR to_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
+            params![sc],
+            |r| r.get(0),
+        )?;
+        let aliases_affected: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_aliases WHERE scope = ?1",
+            params![sc],
+            |r| r.get(0),
+        )?;
+        let emb_orig: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_embeddings WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
+            params![sc],
+            |r| r.get(0),
+        )?;
+        let emb_graph: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory_graph_embeddings WHERE item_id IN (SELECT id FROM memory_items WHERE scope = ?1)",
+            params![sc],
+            |r| r.get(0),
+        )?;
+        let summary = format!(
+            "Purging scope \"{sc}\" would hard-delete {items_affected} fact(s), {edges_affected} edge(s), {aliases_affected} alias(es), and {} embedding(s).",
+            emb_orig + emb_graph
+        );
+        Ok(BlastRadiusReport {
+            operation: "purge_scope".to_string(),
+            target: sc,
+            items_affected: items_affected as usize,
+            edges_affected: edges_affected as usize,
+            aliases_affected: aliases_affected as usize,
+            embeddings_affected: (emb_orig + emb_graph) as usize,
+            conflicts_detected: Vec::new(),
+            affected_ids,
+            summary,
+        })
     }
 
     /// Update `access_count` and `last_accessed_at` for retrieved items without invalidating
@@ -5479,6 +5916,7 @@ impl Ntkg {
         qvec: &[f32],
         q_bq: &[u8],
         q_norm: f64,
+        model_filter: Option<&str>,
         allowed_scopes: &[String],
         scopes_json: &str,
         as_of_v: &str,
@@ -5491,8 +5929,10 @@ impl Ntkg {
             "memory_embeddings" | "memory_graph_embeddings"
         ));
         const MAX_BQ_CACHE_ENTRIES: usize = 4;
+        const MAX_BQ_CACHE_BYTES: usize = 32 * 1024 * 1024;
         let dim = qvec.len() as i64;
         let stride = q_bq.len();
+        let cache_key = (table, dim, model_filter.map(str::to_string));
         let data_version: i64 = self
             .conn
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
@@ -5506,23 +5946,38 @@ impl Ntkg {
             if any_stale {
                 cache_map.clear();
             }
-            if !cache_map.contains_key(&(table, dim)) {
-                if cache_map.len() >= MAX_BQ_CACHE_ENTRIES {
+            if !cache_map.contains_key(&cache_key) {
+                let total_bytes: usize = cache_map.values().map(|c| c.approx_bytes).sum();
+                if cache_map.len() >= MAX_BQ_CACHE_ENTRIES || total_bytes >= MAX_BQ_CACHE_BYTES {
                     cache_map.clear();
                 }
-                let load_sql = format!(
-                    "SELECT m.seq, m.scope, m.category, m.effective_from, m.retired_at,
-                            COALESCE(m.approved_at, m.recorded_at), m.retired_recorded_at, e.bq
-                       FROM {table} e
-                       JOIN memory_items m ON m.id = e.item_id
-                      WHERE e.dim = ?1 AND m.status = 'active'"
-                );
+                let load_sql = if model_filter.is_some() {
+                    format!(
+                        "SELECT m.seq, m.scope, m.category, m.effective_from, m.retired_at,
+                                COALESCE(m.approved_at, m.recorded_at), m.retired_recorded_at, e.bq
+                           FROM {table} e
+                           JOIN memory_items m ON m.id = e.item_id
+                          WHERE e.dim = ?1 AND m.status = 'active' AND e.model = ?2"
+                    )
+                } else {
+                    format!(
+                        "SELECT m.seq, m.scope, m.category, m.effective_from, m.retired_at,
+                                COALESCE(m.approved_at, m.recorded_at), m.retired_recorded_at, e.bq
+                           FROM {table} e
+                           JOIN memory_items m ON m.id = e.item_id
+                          WHERE e.dim = ?1 AND m.status = 'active'"
+                    )
+                };
                 let mut stmt = self.conn.prepare_cached(&load_sql)?;
                 let mut scopes: HashMap<String, u32> = HashMap::new();
                 let mut categories: HashMap<String, u32> = HashMap::new();
                 let mut meta: Vec<BqRowMeta> = Vec::new();
                 let mut bq_bytes: Vec<u8> = Vec::new();
-                let mut rows = stmt.query(params![dim])?;
+                let mut rows = if let Some(mf) = model_filter {
+                    stmt.query(params![dim, mf])?
+                } else {
+                    stmt.query(params![dim])?
+                };
                 while let Some(r) = rows.next()? {
                     let seq: i64 = r.get(0)?;
                     let sc: String = r.get(1)?;
@@ -5556,12 +6011,14 @@ impl Ntkg {
                         has_bq,
                     });
                 }
+                let approx_bytes = bq_bytes.len() + meta.len() * std::mem::size_of::<BqRowMeta>();
                 cache_map.insert(
-                    (table, dim),
+                    cache_key.clone(),
                     BqTableCache {
                         data_version,
                         total_changes,
                         stride,
+                        approx_bytes,
                         scopes,
                         categories,
                         meta,
@@ -5577,7 +6034,7 @@ impl Ntkg {
         let mut legacy_seqs: Vec<i64> = Vec::new();
         {
             let cache_map = self.bq_cache.borrow();
-            let cache = &cache_map[&(table, dim)];
+            let cache = &cache_map[&cache_key];
             if cache.meta.is_empty() {
                 return Ok(Vec::new());
             }
@@ -5639,42 +6096,24 @@ impl Ntkg {
         }
 
         let bq_seqs: Vec<i64> = heap.into_iter().map(|(_, seq)| seq).collect();
-        let hydrate_sql = if cat_filter.is_some() {
-            format!(
-                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
-                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
-                        e.scale, e.vec
-                   FROM memory_items m
-                   JOIN {table} e ON e.item_id = m.id
-                  WHERE m.seq IN (SELECT value FROM json_each(?1))
-                    AND m.status = 'active'
-                    AND m.scope IN (SELECT value FROM json_each(?2))
-                    AND e.dim = ?3
-                    AND m.effective_from <= ?4
-                    AND COALESCE(m.approved_at, m.recorded_at) <= ?5
-                    AND (m.retired_at IS NULL OR m.retired_at > ?4 OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5))
-                    AND m.category = ?6"
-            )
-        } else {
-            format!(
-                "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
-                        m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
-                        m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
-                        m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
-                        e.scale, e.vec
-                   FROM memory_items m
-                   JOIN {table} e ON e.item_id = m.id
-                  WHERE m.seq IN (SELECT value FROM json_each(?1))
-                    AND m.status = 'active'
-                    AND m.scope IN (SELECT value FROM json_each(?2))
-                    AND e.dim = ?3
-                    AND m.effective_from <= ?4
-                    AND COALESCE(m.approved_at, m.recorded_at) <= ?5
-                    AND (m.retired_at IS NULL OR m.retired_at > ?4 OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5))"
-            )
-        };
+        let hydrate_sql = format!(
+            "SELECT m.id, m.scope, m.category, m.subject_key, m.title, m.body,
+                    m.source_doc_id, m.source_quote, m.source_loc, m.effective_from, m.retired_at,
+                    m.recorded_at, m.retired_recorded_at, m.replaced_by, m.updated_by,
+                    m.status, m.source_trust, m.retired_by, m.decided_by, m.approved_at,
+                    e.scale, e.vec
+               FROM memory_items m
+               JOIN {table} e ON e.item_id = m.id
+              WHERE m.seq IN (SELECT value FROM json_each(?1))
+                AND m.status = 'active'
+                AND m.scope IN (SELECT value FROM json_each(?2))
+                AND e.dim = ?3
+                AND m.effective_from <= ?4
+                AND COALESCE(m.approved_at, m.recorded_at) <= ?5
+                AND (m.retired_at IS NULL OR m.retired_at > ?4 OR (m.retired_recorded_at IS NOT NULL AND m.retired_recorded_at > ?5))
+                AND (?6 IS NULL OR m.category = ?6)
+                AND (?7 IS NULL OR e.model = ?7)"
+        );
         let mut hyd_stmt = self.conn.prepare_cached(&hydrate_sql)?;
         let mut scored: Vec<(f64, MemoryItem)> = Vec::new();
 
@@ -5683,11 +6122,15 @@ impl Ntkg {
                 return Ok(());
             }
             let seqs_json = serde_json::to_string(batch)?;
-            let mut rows = if let Some(cat) = cat_filter {
-                hyd_stmt.query(params![seqs_json, scopes_json, dim, as_of_v, known, cat])?
-            } else {
-                hyd_stmt.query(params![seqs_json, scopes_json, dim, as_of_v, known])?
-            };
+            let mut rows = hyd_stmt.query(params![
+                seqs_json,
+                scopes_json,
+                dim,
+                as_of_v,
+                known,
+                cat_filter,
+                model_filter
+            ])?;
             while let Some(r) = rows.next()? {
                 let item = row_to_item(r)?;
                 let scale: f64 = r.get(20)?;
@@ -5957,6 +6400,7 @@ impl Ntkg {
                         track_access,
                         boost_salience,
                         decay_half_life_days: args.get("decay_half_life_days").and_then(Value::as_f64),
+                        trigram_fallback: args.get("trigram_fallback").and_then(Value::as_bool).unwrap_or(false),
                         require_single_item_coverage: args.get("require_single_item_coverage").and_then(Value::as_bool).unwrap_or(false),
                         max_context_chars,
                     },
@@ -6404,6 +6848,27 @@ fn single_item_gap(
     Ok(Some(best))
 }
 
+fn char_trigrams(text: &str) -> HashSet<[char; 3]> {
+    let chars: Vec<char> = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let mut set = HashSet::new();
+    for w in chars.windows(3) {
+        set.insert([w[0], w[1], w[2]]);
+    }
+    set
+}
+
+fn trigram_dice(a: &HashSet<[char; 3]>, b: &HashSet<[char; 3]>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count();
+    (2.0 * inter as f64) / (a.len() + b.len()) as f64
+}
+
 fn empty_result(
     query_terms: Vec<String>,
     missing_terms: Vec<String>,
@@ -6417,6 +6882,7 @@ fn empty_result(
     };
     RetrievalResult {
         answerable: false,
+        evidence: EvidenceKind::Abstain,
         query_terms,
         missing_terms,
         expanded_aliases,
