@@ -97,6 +97,24 @@ enum HookClient {
     Claude,
     Cursor,
     Codex,
+    Agy,
+    All,
+}
+
+fn resolve_actor(explicit: Option<String>, fallback: &str) -> String {
+    if let Some(v) = explicit {
+        let t = v.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    if let Ok(env_agent) = std::env::var("NTKG_AGENT") {
+        let t = env_agent.trim();
+        if !t.is_empty() {
+            return t.to_string();
+        }
+    }
+    fallback.to_string()
 }
 
 #[derive(Subcommand)]
@@ -114,7 +132,7 @@ enum Cmd {
         #[arg(long)] source_loc: Option<String>,
         #[arg(long)] effective_from: String,
         #[arg(long)] recorded_at: Option<String>,
-        #[arg(long, default_value = "cli")] updated_by: String,
+        #[arg(long)] updated_by: Option<String>,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
         #[arg(long)] expected_active_id: Option<String>,
         #[arg(long, value_enum, default_value_t = StatusArg::Active)] status: StatusArg,
@@ -134,7 +152,7 @@ enum Cmd {
         #[arg(long)] source_loc: Option<String>,
         #[arg(long)] effective_from: String,
         #[arg(long)] recorded_at: Option<String>,
-        #[arg(long, default_value = "cli")] updated_by: String,
+        #[arg(long)] updated_by: Option<String>,
     },
     /// Retire an active fact without replacing it.
     Retire {
@@ -286,7 +304,8 @@ enum Cmd {
         /// Skip unchanged files by SHA-256 and retire previous active sections of modified files.
         #[arg(long)] changed_only: bool,
     },
-    /// Print ready-to-drop MCP config and session-end capture hook templates for an AI coding client.
+    /// Print ready-to-drop MCP config and session-end capture hook templates for AI coding clients (alias: bind).
+    #[command(visible_alias = "bind")]
     InitHooks {
         #[arg(value_enum)] client: HookClient,
         /// Directory of Markdown notes to sync incrementally on session end.
@@ -829,6 +848,23 @@ fn run_mcp(
                 let params = req.get("params").cloned().unwrap_or(json!({}));
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let mut args = params.get("arguments").cloned().unwrap_or(json!({}));
+                if matches!(name, "ntkg_insert" | "ntkg_supersede") {
+                    if let Some(obj) = args.as_object_mut() {
+                        let missing = obj
+                            .get("updated_by")
+                            .and_then(Value::as_str)
+                            .map(|s| s.trim().is_empty())
+                            .unwrap_or(true);
+                        if missing {
+                            if let Ok(agent) = std::env::var("NTKG_AGENT") {
+                                let t = agent.trim();
+                                if !t.is_empty() {
+                                    obj.insert("updated_by".into(), json!(t));
+                                }
+                            }
+                        }
+                    }
+                }
                 // Enforce server-bound scopes when --lock-team / --lock-user are configured.
                 let locked_scopes: Option<Vec<String>> =
                     if lock_team.is_some() || lock_user.is_some() {
@@ -1124,12 +1160,13 @@ fn run_mcp(
     Ok(())
 }
 
-fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> Result<()> {
-    let db_str = db.to_string_lossy();
-    let sync_cmd = format!(
-        "ntkg --db {db_str} ingest-md {notes_dir} --changed-only --effective-from $(date +%F)"
-    );
-    let out = match client {
+fn hook_config_for(client: HookClient, db_str: &str, notes_dir: &str) -> Value {
+    let sync_for = |agent: &str| {
+        format!(
+            "NTKG_AGENT={agent} ntkg --db {db_str} ingest-md {notes_dir} --changed-only --effective-from $(date +%F)"
+        )
+    };
+    match client {
         HookClient::Claude => json!({
             "client": "claude",
             "files": {
@@ -1137,7 +1174,8 @@ fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> 
                     "mcpServers": {
                         "ntkg": {
                             "command": "ntkg",
-                            "args": ["--db", db_str, "mcp"]
+                            "args": ["--db", db_str, "mcp"],
+                            "env": { "NTKG_AGENT": "claude" }
                         }
                     }
                 },
@@ -1148,7 +1186,7 @@ fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> 
                                 "hooks": [
                                     {
                                         "type": "command",
-                                        "command": sync_cmd
+                                        "command": sync_for("claude")
                                     }
                                 ]
                             }
@@ -1164,7 +1202,8 @@ fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> 
                     "mcpServers": {
                         "ntkg": {
                             "command": "ntkg",
-                            "args": ["--db", db_str, "mcp"]
+                            "args": ["--db", db_str, "mcp"],
+                            "env": { "NTKG_AGENT": "cursor" }
                         }
                     }
                 },
@@ -1172,7 +1211,7 @@ fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> 
                     "version": 1,
                     "hooks": {
                         "stop": [
-                            { "command": sync_cmd }
+                            { "command": sync_for("cursor") }
                         ]
                     }
                 }
@@ -1182,12 +1221,42 @@ fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> 
             "client": "codex",
             "files": {
                 "~/.codex/config.toml": format!(
-                    "[mcp_servers.ntkg]\ncommand = \"ntkg\"\nargs = [\"--db\", \"{db_str}\", \"mcp\"]\n"
+                    "[mcp_servers.ntkg]\ncommand = \"ntkg\"\nargs = [\"--db\", \"{db_str}\", \"mcp\"]\n\n[mcp_servers.ntkg.env]\nNTKG_AGENT = \"codex\"\n"
                 ),
-                "post_session_sync": sync_cmd
+                "post_session_sync": sync_for("codex")
             }
         }),
-    };
+        HookClient::Agy => json!({
+            "client": "agy",
+            "files": {
+                "mcp_config.json": {
+                    "mcpServers": {
+                        "ntkg": {
+                            "command": "ntkg",
+                            "args": ["--db", db_str, "mcp"],
+                            "env": { "NTKG_AGENT": "agy" }
+                        }
+                    }
+                },
+                "post_session_sync": sync_for("agy")
+            }
+        }),
+        HookClient::All => json!({
+            "client": "all",
+            "db": db_str,
+            "bindings": [
+                hook_config_for(HookClient::Claude, db_str, notes_dir),
+                hook_config_for(HookClient::Cursor, db_str, notes_dir),
+                hook_config_for(HookClient::Codex, db_str, notes_dir),
+                hook_config_for(HookClient::Agy, db_str, notes_dir),
+            ]
+        }),
+    }
+}
+
+fn run_init_hooks(client: HookClient, db: &std::path::Path, notes_dir: &str) -> Result<()> {
+    let db_str = db.to_string_lossy();
+    let out = hook_config_for(client, &db_str, notes_dir);
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
 }
@@ -1262,7 +1331,7 @@ fn run(cli: Cli) -> Result<()> {
                     retired_at: None,
                     retired_recorded_at: None,
                     replaced_by: None,
-                    updated_by,
+                    updated_by: resolve_actor(updated_by, "cli"),
                 },
                 conflict_policy.into(),
                 expected_active_id.as_deref(),
@@ -1303,7 +1372,7 @@ fn run(cli: Cli) -> Result<()> {
                     retired_at: None,
                     retired_recorded_at: None,
                     replaced_by: None,
-                    updated_by,
+                    updated_by: resolve_actor(updated_by, "cli"),
                 },
             )?;
             println!("{}", json!({ "ok": true, "old_id": old_id, "new_id": id }));
