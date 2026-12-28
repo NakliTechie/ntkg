@@ -335,6 +335,8 @@ enum Cmd {
     ImportOkf {
         dir: PathBuf,
         #[arg(long, value_enum, default_value_t = PolicyArg::Warn)] conflict_policy: PolicyArg,
+        /// Fallback `effective_from` date when a note omits `effective_from`/`date`/`updated`/`created`.
+        #[arg(long, default_value = "2026-01-01")] effective_from: String,
     },
     /// Print canonical JSON tool manifest.
     Manifest,
@@ -1755,8 +1757,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::ImportOkf {
             dir,
             conflict_policy,
+            effective_from,
         } => {
-            let rep = store.import_okf_dir(&dir, conflict_policy.into())?;
+            let rep = store.import_okf_dir_with_default_date(
+                &dir,
+                conflict_policy.into(),
+                &effective_from,
+            )?;
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Cmd::Stage {

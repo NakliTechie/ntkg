@@ -675,6 +675,17 @@ impl Ntkg {
     /// Deterministically import an Open Knowledge Format (`OKF v0.3`) Markdown + YAML directory
     /// with zero LLM calls.
     pub fn import_okf_dir(&mut self, dir: &Path, policy: ConflictPolicy) -> Result<OkfImportReport> {
+        self.import_okf_dir_with_default_date(dir, policy, "2026-01-01")
+    }
+
+    /// Deterministically import an `OKF v0.3` directory with a caller-supplied fallback
+    /// `effective_from` date (used when a note omits `effective_from`, `date`, `updated`, and `created`).
+    pub fn import_okf_dir_with_default_date(
+        &mut self,
+        dir: &Path,
+        policy: ConflictPolicy,
+        default_effective_from: &str,
+    ) -> Result<OkfImportReport> {
         let mut files = Vec::new();
         collect_md_files(dir, &mut files)?;
         let mut rep = OkfImportReport {
@@ -682,6 +693,16 @@ impl Ntkg {
             ..Default::default()
         };
         let mut pending_edges: Vec<(String, String, String, String)> = Vec::new();
+        let mut pending_md_links: Vec<(String, PathBuf, String, String)> = Vec::new();
+        let mut path_to_id: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut stem_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for p in &files {
+            let st = p.file_stem().and_then(|s| s.to_str()).unwrap_or("okf-item");
+            *stem_counts.entry(slugify(st)).or_insert(0) += 1;
+        }
 
         for path in &files {
             let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -690,8 +711,10 @@ impl Ntkg {
             let mut title = None;
             let mut scope = "company".to_string();
             let mut category = "docs".to_string();
+            let mut category_explicit = false;
             let mut subject_key = None;
-            let mut effective_from = "2026-01-01".to_string();
+            let mut effective_from = default_effective_from.to_string();
+            let mut date_explicit = false;
             let mut recorded_at = None;
             let mut source_doc_id = None;
             let mut source_loc = None;
@@ -705,6 +728,11 @@ impl Ntkg {
                     let end_line = end_idx + 1;
                     body_start = end_line + 1;
                     for l in &lines[1..end_line] {
+                        // Only parse top-level YAML keys so nested lists (e.g. `sources: - id: ... title: ...`)
+                        // never overwrite top-level note metadata.
+                        if l.starts_with(' ') || l.starts_with('\t') || l.starts_with('-') {
+                            continue;
+                        }
                         let Some((k, v)) = l.trim().split_once(':') else {
                             continue;
                         };
@@ -721,9 +749,21 @@ impl Ntkg {
                             "id" => id = Some(val),
                             "title" => title = Some(val),
                             "scope" => scope = val,
-                            "category" => category = val,
+                            "category" => {
+                                category = val;
+                                category_explicit = true;
+                            }
+                            "type" if !category_explicit => {
+                                category = val;
+                            }
                             "subject_key" => subject_key = Some(val),
-                            "effective_from" | "date" => effective_from = val,
+                            "effective_from" | "date" => {
+                                effective_from = val.chars().take(10).collect();
+                                date_explicit = true;
+                            }
+                            "updated" | "created" if !date_explicit => {
+                                effective_from = val.chars().take(10).collect();
+                            }
                             "recorded_at" => recorded_at = Some(val),
                             "source_doc_id" => source_doc_id = Some(val),
                             "source_loc" => source_loc = Some(val),
@@ -760,8 +800,42 @@ impl Ntkg {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("okf-item");
-            let item_id = id.unwrap_or_else(|| format!("okf-{}", slugify(stem)));
+            let base_id = if let Some(explicit) = id {
+                explicit
+            } else if stem_counts.get(&slugify(stem)).copied().unwrap_or(0) > 1 {
+                let rel_no_ext = path
+                    .strip_prefix(dir)
+                    .unwrap_or(path)
+                    .with_extension("")
+                    .to_string_lossy()
+                    .replace(['/', '\\'], "-");
+                format!("okf-{}", slugify(&rel_no_ext))
+            } else {
+                format!("okf-{}", slugify(stem))
+            };
+            let mut item_id = base_id.clone();
+            let mut suffix = 2usize;
+            while !seen_ids.insert(item_id.clone()) {
+                item_id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
             let item_title = title.unwrap_or_else(|| stem.to_string());
+
+            if let Ok(canon) = fs::canonicalize(path) {
+                path_to_id.insert(canon, item_id.clone());
+            }
+
+            // Collect relative `.md` links from the Markdown body so cross-note OKF links become `references` edges.
+            for target in extract_relative_md_links(&body) {
+                if let Some(parent) = path.parent() {
+                    pending_md_links.push((
+                        item_id.clone(),
+                        parent.join(target),
+                        "references".to_string(),
+                        effective_from.clone(),
+                    ));
+                }
+            }
 
             let item = NewMemoryItem {
                 id: item_id.clone(),
@@ -799,7 +873,22 @@ impl Ntkg {
             }
         }
 
+        let mut seen_edges: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        for (from_id, raw_target, rel_type, effective_from) in pending_md_links {
+            if let Ok(canon) = fs::canonicalize(&raw_target) {
+                if let Some(to_id) = path_to_id.get(&canon) {
+                    if to_id != &from_id {
+                        pending_edges.push((from_id, rel_type, to_id.clone(), effective_from));
+                    }
+                }
+            }
+        }
+
         for (from_id, rel_type, to_id, effective_from) in pending_edges {
+            if !seen_edges.insert((from_id.clone(), rel_type.clone(), to_id.clone())) {
+                continue;
+            }
             self.add_edge(&MemoryEdge {
                 from_id,
                 rel_type,
@@ -816,4 +905,31 @@ impl Ntkg {
         }
         Ok(rep)
     }
+}
+
+fn extract_relative_md_links(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b']' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let start = i + 2;
+            if let Some(rel_end) = body[start..].find(')') {
+                let raw = body[start..start + rel_end].trim();
+                let target = raw.split('#').next().unwrap_or("").trim();
+                if !target.is_empty()
+                    && !target.starts_with("http://")
+                    && !target.starts_with("https://")
+                    && !target.starts_with("mailto:")
+                    && target.ends_with(".md")
+                {
+                    out.push(target.replace("%20", " "));
+                }
+                i = start + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
