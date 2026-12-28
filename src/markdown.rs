@@ -694,6 +694,7 @@ impl Ntkg {
         };
         let mut pending_edges: Vec<(String, String, String, String)> = Vec::new();
         let mut pending_md_links: Vec<(String, PathBuf, String, String)> = Vec::new();
+        let mut pending_kc_links: Vec<(String, String, String, String)> = Vec::new();
         let mut path_to_id: std::collections::HashMap<PathBuf, String> =
             std::collections::HashMap::new();
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -727,7 +728,32 @@ impl Ntkg {
                 if let Some(end_idx) = lines.iter().skip(1).position(|l| l.trim() == "---") {
                     let end_line = end_idx + 1;
                     body_start = end_line + 1;
+                    let mut active_kc_rel: Option<String> = None;
                     for l in &lines[1..end_line] {
+                        if let Some(ref rel) = active_kc_rel {
+                            let trimmed = l.trim();
+                            if (l.starts_with(' ') || l.starts_with('\t')) && trimmed.starts_with('-') {
+                                let item_val = trimmed
+                                    .trim_start_matches('-')
+                                    .trim()
+                                    .trim_matches('"')
+                                    .trim_matches('\'');
+                                if !item_val.is_empty() {
+                                    pending_kc_links.push((
+                                        String::new(), // patched to item_id after loop
+                                        rel.clone(),
+                                        item_val.to_string(),
+                                        String::new(),
+                                    ));
+                                }
+                                continue;
+                            }
+                            if !l.starts_with(' ') && !l.starts_with('\t') {
+                                active_kc_rel = None;
+                            } else {
+                                continue;
+                            }
+                        }
                         // Only parse top-level YAML keys so nested lists (e.g. `sources: - id: ... title: ...`)
                         // never overwrite top-level note metadata.
                         if l.starts_with(' ') || l.starts_with('\t') || l.starts_with('-') {
@@ -742,6 +768,33 @@ impl Ntkg {
                             .trim_matches('"')
                             .trim_matches('\'')
                             .replace("\\\"", "\"");
+                        if matches!(
+                            key.as_str(),
+                            "x-kc-corroborates"
+                                | "x-kc-complements"
+                                | "x-kc-extends"
+                                | "x-kc-contradicts"
+                                | "x-kc-supersedes"
+                        ) {
+                            let rel = key.trim_start_matches("x-kc-").to_string();
+                            if val.is_empty() {
+                                active_kc_rel = Some(rel);
+                            } else {
+                                let inner = val.trim_start_matches('[').trim_end_matches(']');
+                                for part in inner.split(',') {
+                                    let p = part.trim().trim_matches('"').trim_matches('\'');
+                                    if !p.is_empty() {
+                                        pending_kc_links.push((
+                                            String::new(),
+                                            rel.clone(),
+                                            p.to_string(),
+                                            String::new(),
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if val.is_empty() {
                             continue;
                         }
@@ -825,6 +878,16 @@ impl Ntkg {
                 path_to_id.insert(canon, item_id.clone());
             }
 
+            // Stamp item_id + effective_from onto any x-kc-* frontmatter links collected for this file.
+            for entry in pending_kc_links.iter_mut().rev() {
+                if entry.0.is_empty() {
+                    entry.0 = item_id.clone();
+                    entry.3 = effective_from.clone();
+                } else {
+                    break;
+                }
+            }
+
             // Collect relative `.md` links from the Markdown body so cross-note OKF links become `references` edges.
             for target in extract_relative_md_links(&body) {
                 if let Some(parent) = path.parent() {
@@ -875,6 +938,36 @@ impl Ntkg {
 
         let mut seen_edges: std::collections::HashSet<(String, String, String)> =
             std::collections::HashSet::new();
+        let bundle_root = dir.parent().unwrap_or(dir);
+        for (from_id, rel_type, raw_target, effective_from) in pending_kc_links {
+            if from_id.is_empty() {
+                continue;
+            }
+            let decoded = raw_target.trim().replace("%20", " ");
+            let trimmed = decoded.trim_start_matches('/');
+            let candidates = [
+                dir.join(trimmed),
+                bundle_root.join(trimmed),
+                dir.join(trimmed.trim_start_matches("wiki/")),
+            ];
+            let mut resolved_to = None;
+            for cand in &candidates {
+                if let Ok(canon) = fs::canonicalize(cand) {
+                    if let Some(to_id) = path_to_id.get(&canon) {
+                        resolved_to = Some(to_id.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(to_id) = resolved_to {
+                if to_id != from_id {
+                    if rel_type == "supersedes" && matches!(policy, ConflictPolicy::AutoSupersede) {
+                        let _ = self.retire(&to_id, &effective_from, Some(&effective_from));
+                    }
+                    pending_edges.push((from_id, rel_type, to_id, effective_from));
+                }
+            }
+        }
         for (from_id, raw_target, rel_type, effective_from) in pending_md_links {
             if let Ok(canon) = fs::canonicalize(&raw_target) {
                 if let Some(to_id) = path_to_id.get(&canon) {
